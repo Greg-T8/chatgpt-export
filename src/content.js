@@ -1,3 +1,16 @@
+// ---------------------------------------------------------------------------
+// Description   : Collect and package ChatGPT conversations and media.
+// Context       : ChatGPT Markdown Export extension; no book context applies.
+// Author        : Greg Tate & coding agent
+// Last Modified : 2026-12-02
+// Revision History:
+//   2026-12-02 - Expand document templates before preparing diagram assets.
+//   2026-12-02 - Package adjacent diagram legends in SVG and PNG assets.
+//   2026-12-02 - Prepare SVG template assets independently of browser matching.
+//   2026-12-02 - Discover diagram answers without legacy role attributes.
+//   2026-12-02 - Match visible diagram messages through nested IDs or unique prose.
+//   2026-12-02 - Capture rendered SVG diagrams with portable PNG copies.
+// ---------------------------------------------------------------------------
 // ChatGPT Export v0.6.34 - content script
 (() => {
   const api = globalThis.browser ?? globalThis.chrome;
@@ -259,6 +272,11 @@
   }
 
   async function fetchBytes(url, accountId = null) {
+    // Generated diagram assets stay local instead of going through the network bridge.
+    if (/^data:image\/(?:svg\+xml|png)[;,]/i.test(url)) {
+      const res = await fetch(url);
+      return {type:res.headers.get('content-type') || '',bytes:new Uint8Array(await res.arrayBuffer())};
+    }
     const u = new URL(url, location.origin);
     if (u.origin === location.origin) {
       const res = await authFetch(u.href, 0, accountId);
@@ -467,6 +485,7 @@
     if (conv && conv.conversation) conv=conv.conversation;
     conv.conversation_id=conv.conversation_id||conv.id||convId;
     report(10,'Preparing messages…');
+    await prepareSourceDiagrams(conv, !!opts.branches);
     const ctx=CGX.createContext();
     const currentTurns=CGX.buildTurns(conv,ctx,conv.current_node,opts);
     const leaves=opts.branches ? CGX.branchLeaves(conv) : [conv.current_node].filter(Boolean);
@@ -712,11 +731,270 @@
 
   const waitForDom = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  // Freeze computed SVG presentation so the archive does not depend on ChatGPT CSS.
+  function serializeDiagram(svg) {
+    const copy = svg.cloneNode(true);
+    const properties = ['fill','fill-opacity','fill-rule','stroke','stroke-opacity','stroke-width','stroke-dasharray','stroke-dashoffset','stroke-linecap','stroke-linejoin','opacity','font-family','font-size','font-weight','font-style','text-anchor','dominant-baseline','color','visibility','display','stop-color','stop-opacity'];
+    const originals = [svg, ...svg.querySelectorAll('*')];
+    const copies = [copy, ...copy.querySelectorAll('*')];
+    for (let index = 0; index < originals.length; index++) {
+      const style = originals[index].ownerDocument.defaultView.getComputedStyle(originals[index]);
+      for (const property of properties) {
+        const value = style.getPropertyValue(property).replace(/url\(["']?[^)]*#([\w:.-]+)["']?\)/g, 'url(#$1)');
+        if (value) copies[index].setAttribute(property, value);
+      }
+    }
+    const bounds = svg.getBoundingClientRect();
+    const viewBox = svg.viewBox?.baseVal;
+    const width = viewBox?.width || bounds.width;
+    const height = viewBox?.height || bounds.height;
+    copy.setAttribute('width', String(width));
+    copy.setAttribute('height', String(height));
+    if (!copy.hasAttribute('viewBox')) copy.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    return CGX.safeInlineSvg(new XMLSerializer().serializeToString(copy));
+  }
+
+  // Rasterize only sanitized SVG, with bounded dimensions and a short decode timeout.
+  async function diagramPng(svg) {
+    const image = new Image();
+    let timer;
+    try {
+      await new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Diagram decode timed out')), 3000);
+        image.onload = resolve;
+        image.onerror = () => reject(new Error('Diagram decode failed'));
+        image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+      });
+      const scale = Math.min(2, 4096 / Math.max(image.naturalWidth, image.naturalHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+      canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL('image/png');
+    } finally {
+      clearTimeout(timer);
+      image.onload = image.onerror = null;
+      image.src = '';
+    }
+  }
+
+  // Resolve source templates for exported branches even when no browser message was matched.
+  async function prepareSourceDiagrams(conv, includeBranches = false) {
+    const messages = [];
+    if (includeBranches) {
+      for (const node of Object.values(conv.mapping || {})) if (node?.message) messages.push(node.message);
+    } else {
+      const visited = new Set();
+      let current = conv.current_node;
+      while (current && !visited.has(current)) {
+        visited.add(current);
+        const node = conv.mapping?.[current];
+        if (!node) break;
+        if (node.message) messages.push(node.message);
+        current = node.parent;
+      }
+    }
+    const cache = new Map();
+    const counts = {requested:0,resolved:0,unavailable:0,source_resolved:0,png:0};
+    for (const message of messages) {
+      if (message.author?.role !== 'assistant') continue;
+      const captures = [...(message.metadata?.cgx_dom_diagrams || [])];
+      const stringParts = (message.content?.parts || []).filter((part) => typeof part === 'string');
+      const prepared = (message.content?.content_type === 'text' ? [stringParts.join('\n\n')] : stringParts).map((part) => CGX.expandRichSource(part));
+      if (prepared.some((part) => part.unsupported)) diag('rich.source', {unsupported:true});
+      const sources = prepared.map((part) => part.source)
+        .flatMap((part) => CGX.svgDiagrams(part).map((item) => item.source));
+      for (const source of sources) {
+        checkCancelled();
+        counts.requested++;
+        let capture = captures.find((item) => item.source === source);
+        if (!capture) {
+          if (!cache.has(source)) {
+            const svg = CGX.resolveSvgSource(source);
+            let png = null;
+            if (svg) {
+              try { png = await diagramPng(svg); } catch (_) { /* Keep the SVG if PNG generation is unavailable. */ }
+            }
+            cache.set(source, svg ? {source,svg,png,origin:'source'} : null);
+          }
+          capture = cache.get(source);
+          if (capture) captures.push(capture);
+        }
+        if (capture) {
+          counts.resolved++;
+          if (capture.origin === 'source') counts.source_resolved++;
+          if (capture.png) counts.png++;
+        } else counts.unavailable++;
+      }
+      if (sources.length) {
+        message.metadata = message.metadata || {};
+        message.metadata.cgx_dom_diagrams = captures;
+      }
+    }
+    if (counts.requested) diag('diagram.source', counts);
+    return counts;
+  }
+
+  // Enumerate accessible DOM trees without crossing frame security boundaries.
+  function diagramDomRoots(start = document) {
+    const roots = [];
+    const seen = new Set();
+    let inaccessibleFrames = 0;
+    const visit = (root) => {
+      if (seen.has(root)) return;
+      seen.add(root);
+      roots.push(root);
+      if (root.shadowRoot) visit(root.shadowRoot);
+      for (const element of root.querySelectorAll('*')) if (element.shadowRoot) visit(element.shadowRoot);
+      for (const frame of root.querySelectorAll('iframe')) {
+        try {
+          if (frame.contentDocument) visit(frame.contentDocument);
+          else inaccessibleFrames++;
+        } catch (_) { inaccessibleFrames++; }
+      }
+    };
+    visit(start);
+    return {roots,inaccessibleFrames};
+  }
+
+  // Bind only an unambiguous set of substantial SVGs within the matched message.
+  async function bindVisibleDiagrams(message, messageEl, text) {
+    const diagrams = CGX.svgDiagrams(CGX.expandRichSource(text).source);
+    const sources = diagrams.map((item) => item.source);
+    if (!sources.length) return;
+    const candidates = [];
+    const scan = {svg_nodes:0,small:0,without_labels:0,foreign_objects:0,inaccessible_frames:0};
+    const accessible = diagramDomRoots(messageEl);
+    scan.inaccessible_frames = accessible.inaccessibleFrames;
+    for (const root of accessible.roots) {
+      for (const svg of root.querySelectorAll('svg')) {
+        scan.svg_nodes++;
+        const bounds = svg.getBoundingClientRect();
+        if (bounds.width < 120 || bounds.height < 60 || svg.closest('button, pre, code')) { scan.small++; continue; }
+        if (svg.querySelector('foreignObject')) { scan.foreign_objects++; continue; }
+        if (!svg.querySelector('text')) scan.without_labels++;
+        candidates.push(svg);
+      }
+    }
+    const captures = [];
+    for (let index = 0; index < sources.length; index++) {
+      checkCancelled();
+      let svg = '';
+      // A capture failure must not interrupt citation binding or the text export.
+      try { if (candidates.length === sources.length) svg = serializeDiagram(candidates[index]); } catch (_) { /* Use static SVG only when it is complete. */ }
+      if (svg && diagrams[index].legend) svg = CGX.withSvgLegend(svg, diagrams[index].legend);
+      const origin = svg ? 'dom' : 'source';
+      svg = svg || CGX.resolveSvgSource(sources[index]);
+      if (!svg) continue;
+      let png = null;
+      try { png = await diagramPng(svg); } catch (_) { /* The vector remains usable when rasterization fails. */ }
+      captures.push({source:sources[index],svg,png,origin});
+    }
+    message.metadata = message.metadata || {};
+    message.metadata.cgx_dom_diagrams = captures;
+    diag('diagram.capture', {requested:sources.length,candidates:candidates.length,captured:captures.length,png:captures.filter((item) => item.png).length,...scan});
+  }
+
+  // Resolve message identity before capture; wrapper IDs can identify a whole turn.
+  function visibleMessageBindings(conv) {
+    const accessible = diagramDomRoots();
+    const nodes = accessible.roots.flatMap((root) => [...root.querySelectorAll('[data-message-author-role="assistant"]')]);
+    const entries = Object.entries(conv.mapping).filter(([, node]) => node?.message?.author?.role === 'assistant');
+    const byId = new Map();
+    for (const [id, node] of entries) {
+      byId.set(id, node.message);
+      if (node.message.id) byId.set(node.message.id, node.message);
+    }
+    const matches = new Map();
+    const assigned = new Set();
+    const counts = {visible_assistants:nodes.length,matched_by_id:0,matched_by_prose:0,discovered_by_prose:0,accessible_trees:accessible.roots.length,inaccessible_frames:accessible.inaccessibleFrames,total_svgs:accessible.roots.reduce((total, root) => total + root.querySelectorAll('svg').length, 0)};
+    for (const element of nodes) {
+      const host = element.closest('article') || element.closest('[data-testid^="conversation-turn"]') || element;
+      const idNodes = [element, element.closest('[data-message-id]'), ...element.querySelectorAll('[data-message-id]')];
+      let candidates = [...new Set(idNodes.map((node) => byId.get(node?.getAttribute('data-message-id'))).filter(Boolean))];
+      // Consult the broader turn only when it identifies one assistant unambiguously.
+      if (!candidates.length) candidates = [...new Set([host, ...host.querySelectorAll('[data-message-id]')].map((node) => byId.get(node.getAttribute('data-message-id'))).filter(Boolean))];
+      if (candidates.length !== 1 || assigned.has(candidates[0])) continue;
+      matches.set(element, candidates[0]);
+      assigned.add(candidates[0]);
+      counts.matched_by_id++;
+    }
+    // Compare prose only on the active branch, excluding SVG templates and citations.
+    const active = [];
+    const visited = new Set();
+    let current = conv.current_node;
+    while (current && !visited.has(current)) {
+      visited.add(current);
+      const node = conv.mapping[current];
+      if (!node) break;
+      if (node.message?.author?.role === 'assistant') active.push(node.message);
+      current = node.parent;
+    }
+    const normalize = (value) => String(value || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const anchors = active.map((message) => {
+      const prose = (message.content?.parts || []).filter((part) => typeof part === 'string').join('\n').split(/<svg\b/i)[0]
+        .replace(/<[^>]*>/g, ' ').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[\uE200-\uE2FF][\s\S]*?[\uE200-\uE2FF]/g, ' ');
+      const words = normalize(prose).split(' ');
+      return {message,anchor:words.length >= 12 ? words.slice(0, 32).join(' ') : null};
+    });
+    const visibleProse = new Map(nodes.map((element) => [element, normalize(element.innerText || element.textContent)]));
+    for (const element of nodes) {
+      if (matches.has(element)) continue;
+      const candidates = anchors.filter((entry) => entry.anchor && visibleProse.get(element).includes(entry.anchor));
+      if (candidates.length !== 1) continue;
+      const candidate = candidates[0];
+      if (assigned.has(candidate.message) || nodes.filter((node) => visibleProse.get(node).includes(candidate.anchor)).length !== 1) continue;
+      matches.set(element, candidate.message);
+      assigned.add(candidate.message);
+      counts.matched_by_prose++;
+    }
+    // Discover answer scopes from unique prose when the page has no known message wrapper.
+    const proseCache = new Map();
+    const proseOf = (element) => {
+      if (!proseCache.has(element)) proseCache.set(element, normalize(element.innerText || element.textContent));
+      return proseCache.get(element);
+    };
+    const scopes = accessible.roots.flatMap((root) => [...root.querySelectorAll('*')])
+      .filter((element) => element.namespaceURI === 'http://www.w3.org/1999/xhtml' && !element.closest('head, script, style, nav, header, footer, button, pre, code, [hidden], [aria-hidden="true"]'));
+    counts.prose_scopes = scopes.length;
+    counts.usable_anchors = anchors.filter((entry) => entry.anchor).length;
+    const substantiveSvgs = (element) => diagramDomRoots(element).roots.reduce((total, root) => total + [...root.querySelectorAll('svg')]
+      .filter((svg) => { const bounds = svg.getBoundingClientRect(); return bounds.width >= 120 && bounds.height >= 60 && !svg.closest('button, pre, code'); }).length, 0);
+    for (const entry of anchors) {
+      if (!entry.anchor || assigned.has(entry.message) || anchors.filter((other) => other.anchor === entry.anchor).length !== 1) continue;
+      const candidates = scopes.filter((element) => proseOf(element).includes(entry.anchor));
+      const parents = new Set();
+      for (const candidate of candidates) {
+        let parent = candidate.parentElement;
+        while (parent) { parents.add(parent); parent = parent.parentElement; }
+      }
+      const leaves = candidates.filter((element) => !parents.has(element));
+      if (leaves.length !== 1) continue;
+      const seed = leaves[0];
+      const expected = (entry.message.content?.parts || []).filter((part) => typeof part === 'string').join('\n').match(/<svg\b/gi)?.length || 0;
+      let scope = seed.closest('article, section, [data-testid^="conversation-turn"], [data-message-id]') || seed.parentElement || seed;
+      // Expand only within one answer; a whole-page SVG search could pair unrelated diagrams.
+      for (let parent = seed; parent && !parent.matches('main, body, html'); parent = parent.parentElement) {
+        if (anchors.some((other) => other.message !== entry.message && other.anchor && proseOf(parent).includes(other.anchor))) break;
+        if (expected && substantiveSvgs(parent) >= expected) { scope = parent; break; }
+      }
+      if (scope.matches('main, body, html') || anchors.some((other) => other.message !== entry.message && other.anchor && proseOf(scope).includes(other.anchor))) continue;
+      if ([...matches.keys()].some((element) => element.contains(scope) || scope.contains(element))) continue;
+      matches.set(scope, entry.message);
+      assigned.add(entry.message);
+      counts.discovered_by_prose++;
+    }
+    const withSvg = entries.map(([, node]) => node.message).filter((message) => (message.content?.parts || []).some((part) => typeof part === 'string' && /<svg\b/i.test(part)));
+    diag('diagram.binding', {...counts,svg_answers:withSvg.length,unmatched_svg_answers:withSvg.filter((message) => !assigned.has(message)).length});
+    return matches;
+  }
+
   // Resolve source links and AsyncImage assets from the rendered DIL components
   // when ChatGPT omits their bindings from the conversation API response.
   async function bindVisibleCitationUrls(conv) {
-    if (!conv || !conv.mapping) return 0;
-    const byId = new Map(Object.values(conv.mapping).filter((node) => node && node.message).map((node) => [node.message.id, node.message]));
+    conv = conv?.conversation || conv;
+    if (!conv?.mapping) { diag('diagram.binding', {status:'mapping_unavailable'}); return 0; }
+    const bindings = visibleMessageBindings(conv);
     const previousFocus = document.activeElement;
     const visibleImages = new Map();
     let added = 0;
@@ -728,7 +1006,7 @@
         visibleImages.set(url, {url,alt:(image.alt||'').trim()});
       }
     }
-    for (const messageEl of document.querySelectorAll('[data-message-author-role="assistant"]')) {
+    for (const [messageEl, message] of bindings) {
       checkCancelled();
       const host = messageEl.closest('article') || messageEl.closest('[data-testid^="conversation-turn"]') || messageEl;
       for (const image of host.querySelectorAll('[data-d-component="image"] img[src]')) {
@@ -737,11 +1015,9 @@
           visibleImages.set(url, {url,alt:(image.alt||'').trim()});
         }
       }
-      const id = host.getAttribute('data-message-id') || messageEl.getAttribute('data-message-id') || host.querySelector('[data-message-id]')?.getAttribute('data-message-id');
-      const message = id && byId.get(id);
-      if (!message) continue;
       const text = (message.content && Array.isArray(message.content.parts) ? message.content.parts : [])
         .filter((part) => typeof part === 'string').join('\n');
+      await bindVisibleDiagrams(message, messageEl, text);
       const refsByPopover = [...text.matchAll(/<Cite\b[^>]*\brefs=\{(\[[\s\S]*?\])\}\s*\/?\s*>/g)]
         .map((match) => { try { return JSON.parse(match[1]).map(String); } catch (_) { return []; } });
       if (refsByPopover.length) {

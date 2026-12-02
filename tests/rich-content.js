@@ -1,0 +1,121 @@
+// ---------------------------------------------------------------------------
+// Description   : Verify general rich templates, document components, and writing blocks.
+// Context       : ChatGPT Markdown Export browser regression suite.
+// Author        : Greg Tate & coding agent
+// Last Modified : 2026-12-02
+// Revision History:
+//   2026-12-02 - Initial shared-parser checks and optional supplied-document checks.
+// ---------------------------------------------------------------------------
+(async () => {
+  const checks = [];
+  const assert = (value, label) => { if (!value) throw Error(label); checks.push(`PASS: ${label}`); };
+  const makeConversation = (source) => ({title:'Rich document regression',current_node:'answer',mapping:{answer:{parent:null,message:{id:'answer',author:{role:'assistant'},content:{content_type:'text',parts:[source]}}}}});
+  const render = (source, options = {}) => {
+    const conversation = makeConversation(source), ctx = CGX.createContext();
+    const turns = CGX.buildTurns(conversation, ctx, null, options);
+    return {ctx,html:turns[0].html.join(''),md:turns[0].md.join('')};
+  };
+  const parse = (html) => new DOMParser().parseFromString(html, 'text/html');
+  try {
+    const sourceCode = await (await fetch('../src/content.js')).text();
+    const instrumented = sourceCode.replace('const api = globalThis.browser ?? globalThis.chrome;', 'const api = testApi;')
+      .replace(/\}\)\(\);\s*$/, 'globalThis.richTest = {prepareSourceDiagrams,exportConversation};})();');
+    new Function('testApi', instrumented)({runtime:{onMessage:{addListener(){}}}});
+    const expr = (body) => CGXRich.expand(`<svg><text>{${body}}</text></svg>`, true);
+    assert(expr('true ? "one" : missing.field').source.includes('one'), 'Ternaries evaluate only their selected branch');
+    assert(expr('false && missing.field').source.includes('false'), 'Logical AND short circuits unavailable variables');
+    assert(expr('true || missing.field').source.includes('true'), 'Logical OR short circuits unavailable variables');
+    assert(expr('null ?? ("1" == 1 ? "ok" : "bad")').source.includes('ok'), 'Nullish fallback and primitive equality follow template expression semantics');
+    assert(expr('!false && 2 + 3 * 4 === 14 ? "ok" : "bad"').source.includes('ok'), 'Boolean, comparison, and arithmetic precedence are shared');
+    const branching = CGXRich.expand('{#each [{v:0},{v:1},{v:2}] as item}{#if item.v === 0}A{:else if item.v === 1}B{:else}C{/if}{/each}');
+    assert(!branching.unsupported && branching.source === 'ABC', 'Each, if, else-if, and else blocks compose through one template tree');
+    assert(CGXRich.expand('{#each Array.from({length:3}) as item}{item}{/each}').unsupported, 'Unsupported function calls are reported instead of summarized');
+    assert(CGX.expandRichSource('{#each getItems() as item}<text>{item}</text>{/each}').source.includes('Original source is preserved'), 'Unsupported outer templates retain their original source explicitly');
+    const literal = '```text\n<card>{#each [{x:1}] as n}{n.x}{/each}</card>\n```\n\nUse `{state.connected}` literally.';
+    assert(CGXRich.expand(literal).source === literal && !CGXRich.expand(literal).unsupported, 'Code fences and inline code stay literal during template evaluation');
+    assert(CGXRich.expand('Keep this literal brace { without a closing one.').source.includes('{'), 'Ordinary prose with literal braces is not treated as a template');
+    assert(parse(render('    literal indented code').html).querySelector('pre code').textContent.includes('literal indented code'), 'Ordinary indented Markdown code retains its code semantics');
+    const writing = '<WritingBlock id="123" variant="document">---\nname: example\ndescription: Keep this content\n---\n\n# Sample document\n\n## Purpose\n\n- First item\n- Second item\n\n```xml\n<row>{state.active}</row>\n```\n</WritingBlock>\n\n## Next section\n\nOutside the writing block.';
+    const writingResult = render(writing);
+    const writingDoc = parse(writingResult.html), writingBlock = writingDoc.querySelector('.writing-block');
+    assert(!!writingBlock && writingBlock.querySelector('h1').textContent === 'Sample document', 'XML-style writing blocks preserve their document container and Markdown heading');
+    assert(writingBlock.querySelectorAll('li').length === 2 && writingBlock.querySelector('code.language-yaml').textContent.includes('description: Keep this content'), 'Writing blocks retain front matter and list items');
+    assert(writingBlock.querySelector('code.language-xml').textContent.includes('<row>{state.active}</row>'), 'Code inside writing blocks is preserved without component or variable expansion');
+    assert(!writingDoc.body.textContent.includes('</WritingBlock>') && writingBlock.nextElementSibling.textContent === 'Next section', 'Writing-block boundaries do not leak and following sections remain outside the block');
+    assert(writingResult.md.includes('> **Writing**') && writingResult.md.includes('name: example'), 'Pure Markdown retains writing-block structure and content');
+    const svgCode = '<WritingBlock variant="document"># Literal example\n\n```xml\n<svg viewBox="0 0 200 100">{#each [1,2] as n}<text>{n}</text>{/each}</svg>\n```\n</WritingBlock>';
+    const literalSvg = render(svgCode);
+    assert(literalSvg.ctx.images.length === 0 && parse(literalSvg.html).querySelector('code').textContent.includes('{#each [1,2] as n}'), 'SVG examples in writing blocks stay literal code rather than becoming generated diagrams');
+    assert(parse(render(':::writing{subject="Status"}\n# Update\n\nDone.\n:::').html).querySelector('.writing-block').textContent.includes('Done.'), 'Legacy writing syntax uses the same document renderer');
+    const palette = '<card gap={2}><title size="md">Example palette</title>{#each [{shade:"#123456",label:"Edge",detail:"First arbitrary description"},{shade:"#abcdef",label:"Archive",detail:"Second arbitrary description"}] as entry}<row align="center"><box background={entry.shade} size="24px" radius="sm"/><box width="65px"><text weight="medium">{entry.label}</text></box><text color="secondary" size="sm">{entry.detail}</text></row>{/each}</card>';
+    const paletteResult = render(palette), paletteDoc = parse(paletteResult.html);
+    assert(paletteDoc.querySelectorAll('div[style*="background:#"]').length === 2 && paletteDoc.body.textContent.includes('Second arbitrary description'), 'Outer loops render all palette rows and their dynamic colors');
+    assert(paletteDoc.querySelector('div[style*="background:#123456"]').getAttribute('style').includes('width:24px'), 'Component dimensions are rendered from typed attributes');
+    assert(!/[{}]/.test(paletteDoc.body.textContent) && paletteResult.md.includes('Edge') && paletteResult.md.includes('Archive'), 'HTML and Markdown contain resolved values instead of template syntax');
+    assert(paletteDoc.querySelector('h3').textContent === 'Example palette', 'Component titles remain structured headings');
+    const allowedMarkdown = render(palette, {mdHtml:true});
+    assert(allowedMarkdown.md.includes('background:#123456') && allowedMarkdown.md.includes('<section'), 'Markdown with HTML enabled retains card and palette presentation');
+    const renamedPalette = palette.replaceAll('entry', 'sample').replaceAll('shade', 'pigment').replaceAll('label', 'name').replaceAll('detail', 'description').replaceAll('Edge', 'Gateway').replaceAll('#123456', '#fedcba');
+    const renamedDoc = parse(render(renamedPalette).html);
+    assert(renamedDoc.body.textContent.includes('Gateway') && renamedDoc.querySelector('div[style*="background:#fedcba"]'), 'Renamed loop variables, object fields, labels, and colors use identical parsing rules');
+    const numbered = render('<list marker="number"><list-item>First action</list-item><list-item>Second action</list-item></list>');
+    assert(numbered.md.includes('1. First action') && numbered.md.includes('2. Second action') && parse(numbered.html).querySelectorAll('ol > li').length === 2, 'Ordered component lists retain their numbering in HTML and pure Markdown');
+    const matrix = '<card>{#each [{label:"Standby",up:false,running:false},{label:"Exercise",up:false,running:true},{label:"Recovery",up:true,running:true}] as scene}\n    **{scene.label}**\n    <svg viewBox="0 0 200 100"><rect x="10" y="10" width="180" height="80" fill={scene.running?"#16a34a":"#94a3b8"}/><text x="20" y="35">{scene.up?"Linked":"Separate"}</text><text x="20" y="60">{scene.running?"On":"Off"}</text>{#if !scene.up}<path d="M10 10 L20 20" stroke="#dc2626"/>{/if}</svg>{/each}</card>';
+    const matrixConv = makeConversation(matrix), matrixCounts = await richTest.prepareSourceDiagrams(matrixConv);
+    const states = matrixConv.mapping.answer.message.metadata.cgx_dom_diagrams;
+    assert(matrixCounts.requested === 3 && matrixCounts.resolved === 3 && matrixCounts.png === 3, 'Outer document loops generate every state-specific SVG and PNG');
+    const stateDocs = states.map((state) => new DOMParser().parseFromString(state.svg, 'image/svg+xml'));
+    assert(stateDocs[0].querySelectorAll('path').length === 1 && stateDocs[1].querySelectorAll('path').length === 1 && stateDocs[2].querySelectorAll('path').length === 0, 'Conditional paths follow each state value without scenario-name checks');
+    assert(stateDocs[0].querySelectorAll('text')[1].textContent === 'Off' && stateDocs[2].querySelector('text').textContent === 'Linked', 'Conditional labels reflect arbitrary state fields');
+    const exportedMatrix = await richTest.exportConversation('states', {md:true,html:true,images:true,files:false,json:false,thinking:false,mdHtml:true,branches:false,embeddedMd:false}, '', {}, matrixConv);
+    assert(exportedMatrix.files.filter((file) => file.name.endsWith('.png')).length === 3 && exportedMatrix.imageFailures === 0, 'The export pipeline packages every generated diagram');
+    assert(!exportedMatrix.files.find((file) => file.name.endsWith('.html')).content.includes('Diagram unavailable'), 'Generated diagrams resolve through the same renderer used for packaged exports');
+    const matrixDoc = parse(exportedMatrix.files.find((file) => file.name.endsWith('.html')).content);
+    assert(['Standby','Exercise','Recovery'].every((label) => [...matrixDoc.querySelectorAll('strong')].some((node) => node.textContent === label)), 'Component indentation does not turn later generated state headings into code');
+    const joplin = await richTest.exportConversation('joplin', {format:'jex',md:true,html:false,images:true,files:true,json:false,thinking:false,mdHtml:false,jexCompactHtml:true,branches:false,embeddedMd:true,modernEmbeddedMd:true}, '', {}, makeConversation(writing + '\n\n' + palette + '\n\n' + matrix));
+    const joplinMarkdown = joplin.files.find((file) => file.name.endsWith('.modern.joplin.md'))?.content || '';
+    assert(joplin.files.filter((file) => file.name.endsWith('.png')).length === 3 && joplinMarkdown.includes('images/img-002.png') && joplinMarkdown.includes('Sample document') && joplinMarkdown.includes('Second arbitrary description') && !joplinMarkdown.includes('</WritingBlock>'), 'Joplin export options retain writing content, palette entries, and linked state-diagram resources');
+    const quoted = render('<WritingBlock subject="A > B"><text>Preserved</text></WritingBlock>');
+    assert(parse(quoted.html).querySelector('.writing-block').textContent.includes('A > B') && quoted.html.includes('Preserved'), 'Quoted comparison signs do not break component tag boundaries');
+    const unsafe = render('<card onclick="alert(1)"><box background="url(https://example.com/x)" size="24px"/><text>&lt;img src=x onerror=alert(1)&gt;</text></card>');
+    assert(!parse(unsafe.html).querySelector('img,script') && !unsafe.html.includes('onclick=') && !unsafe.html.includes('background:url'), 'Untrusted markup and arbitrary CSS do not become executable component content');
+    const unknown = render('<FutureWidget>Keep this content.</FutureWidget>');
+    assert(parse(unknown.html).body.textContent.includes('Keep this content.'), 'Unknown components retain their content as literal markup');
+
+    // Local source fixtures are optional and remain outside version control.
+    let supplied = null;
+    try { const response = await fetch('../troubleshooting/rich-source-fixtures.json'); if (response.ok) supplied = await response.json(); } catch (_) { /* Portable checks do not require private conversation data. */ }
+    if (supplied) {
+      const documents = Array.isArray(supplied) ? supplied : [supplied];
+      for (let index = 0; index < documents.length; index++) {
+        const conversation = makeConversation(documents[index]);
+        const counts = await richTest.prepareSourceDiagrams(conversation);
+        const packaged = await richTest.exportConversation('supplied', {md:true,html:true,images:true,files:false,json:false,thinking:false,mdHtml:true,branches:false,embeddedMd:false}, '', {}, conversation);
+        const html = packaged.files.find((file) => file.name.endsWith('.html')).content;
+        const doc = parse(html), message = conversation.mapping.answer.message;
+        assert(counts.requested === 5 && counts.resolved === 5 && counts.png === 5, 'Supplied document resolves its convention diagram, three comparison states, and integration diagram');
+        assert(doc.querySelectorAll('.writing-block').length === 1 && doc.querySelector('.writing-block').textContent.includes('Quality Assurance'), 'Supplied writing block includes its complete document through the final section');
+        const paletteCard = [...doc.querySelectorAll('section')].find((section) => section.querySelector('h3')?.textContent === 'Semantic color palette');
+        assert(!!paletteCard && paletteCard.querySelectorAll('div[style*="background:#"]').length === 7, 'Supplied palette includes all seven color swatches');
+        assert(paletteCard.textContent.includes('Management and control plane') && paletteCard.textContent.includes('Replication and synchronization'), 'Supplied palette descriptions are preserved');
+        assert(!doc.body.textContent.includes('{#each') && !doc.body.textContent.includes('{/each}') && !doc.body.textContent.includes('{item.') && !html.includes('Diagram unavailable'), 'Supplied export contains no unresolved template loops or unavailable diagrams');
+        assert(packaged.files.filter((file) => file.name.endsWith('.svg')).length === 5 && packaged.files.filter((file) => file.name.endsWith('.png')).length === 5, 'Supplied export packages five SVG and five PNG files');
+        const stateSvgs = message.metadata.cgx_dom_diagrams.map((item) => item.svg).filter((svg) => svg.includes('Recovery segment'));
+        assert(stateSvgs.length === 3 && stateSvgs[0].includes('Powered off') && stateSvgs[1].includes('Isolated workload testing') && stateSvgs[2].includes('Recovery prefixes advertised'), 'All three supplied state diagrams preserve their distinct operational labels');
+        assert(['Normal operation','Isolated recovery test','Actual disaster recovery'].every((label) => [...doc.querySelectorAll('strong')].some((node) => node.textContent === label)), 'Every supplied comparison-state heading is formatted instead of leaking Markdown asterisks');
+        const previewContext = CGX.createContext();
+        const previewTurns = CGX.buildTurns(conversation, previewContext, null, {mdHtml:true});
+        const preview = {ctx:previewContext,html:previewTurns[0].html.join('')};
+        let previewHtml = preview.html;
+        for (const image of preview.ctx.images) previewHtml = previewHtml.split(image.ph).join(image.candidates[0]);
+        document.getElementById('document-preview').innerHTML = previewHtml;
+      }
+      if (location.hash === '#preview') { document.getElementById('results').hidden = true; document.querySelector('h1').hidden = true; }
+    }
+    document.getElementById('results').textContent = checks.join('\n') + `\n\n${checks.length} checks passed.`;
+    globalThis.richTestResult = {passed:checks.length,failed:0};
+  } catch (error) {
+    document.getElementById('results').textContent = checks.join('\n') + `\nFAIL: ${error.stack}`;
+    globalThis.richTestResult = {passed:checks.length,failed:1,error:String(error)};
+  }
+})();

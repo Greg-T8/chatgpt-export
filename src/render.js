@@ -1,3 +1,16 @@
+// ---------------------------------------------------------------------------
+// Description   : Render ChatGPT conversations as Markdown and HTML.
+// Context       : ChatGPT Markdown Export extension; no book context applies.
+// Author        : Greg Tate & coding agent
+// Last Modified : 2026-12-02
+// Revision History:
+//   2026-12-02 - Share document template and component parsing across formats.
+//   2026-12-02 - Preserve nested legend rows and use concise citation labels.
+//   2026-12-02 - Include adjacent legend symbols and labels in diagram assets.
+//   2026-12-02 - Resolve bounded SVG templates without executing source code.
+//   2026-12-02 - Remove residual diagram row wrappers from exported prose.
+//   2026-12-02 - Preserve SVG labels, styles, and captured diagram assets.
+// ---------------------------------------------------------------------------
 // Turns conversation JSON (/backend-api/conversation/{id}) into Markdown and HTML.
 // Images are not downloaded here: each image receives a CGXIMG<n>Z marker,
 // later replaced with a local path or remote URL (see content.js).
@@ -83,24 +96,198 @@
     return out.replace(/\(\s*\)/g, "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n");
   }
 
+  // Read the small, declarative row components used for diagram legends.
+  function svgLegendItems(source) {
+    if (!source || source.length > 10000 || /<\/?(?!(?:row|box|icon|caption|text)\b)[A-Za-z]/i.test(source)) return [];
+    const items = [];
+    const attr = (markup, name) => markup.match(new RegExp(`\\b${name}\\s*=\\s*(?:["']([^"']*)["']|\\{([\\d.]+)\\})`, 'i'))?.slice(1).find((value) => value !== undefined) || '';
+    const color = (value, fallback) => {
+      if (/^#[0-9a-f]{3,8}$/i.test(value)) return value;
+      if (/success|green/i.test(value)) return '#16a34a';
+      if (/danger|error|red/i.test(value)) return '#dc2626';
+      return fallback;
+    };
+    let symbol = null;
+    const parts = /<box\b[^>]*\/\s*>|<icon\b[^>]*\/\s*>|<(caption|text)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi;
+    for (const match of source.matchAll(parts)) {
+      const markup = match[0];
+      if (/^<box\b/i.test(markup)) symbol = {kind:attr(markup, 'radius') === 'full' ? 'dot' : 'box',color:color(attr(markup, 'background') || attr(markup, 'color'), '#16a34a')};
+      else if (/^<icon\b/i.test(markup)) {
+        const name = attr(markup, 'name');
+        symbol = /^(?:x|cross)$/i.test(name) ? {kind:'cross',color:color(attr(markup, 'color'), '#dc2626')} : /^(?:circle|dot)$/i.test(name) ? {kind:'dot',color:color(attr(markup, 'color'), '#16a34a')} : null;
+      } else {
+        const label = new DOMParser().parseFromString(match[2].replace(/<[^>]*>/g, ' '), 'text/html').body.textContent.replace(/\s+/g, ' ').trim();
+        if (!label || label.length > 200 || items.length >= 16) return [];
+        items.push({label,symbol});
+        symbol = null;
+      }
+    }
+    // A row containing plain text still carries a useful legend label.
+    if (!items.length && !/<(?:box|icon|caption|text)\b/i.test(source)) {
+      const label = source.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+      if (label && label.length <= 200) items.push({label,symbol:null});
+    }
+    return items;
+  }
+
+  // Treat an adjacent legend row as part of its SVG so it survives image-only consumers.
+  function svgDiagrams(text) {
+    const source = String(text || '');
+    const items = [];
+    const literals = CGXRich.codeRanges(source);
+    for (const match of source.matchAll(/<svg\b[\s\S]*?<\/svg\s*>/gi)) {
+      if (literals.some((range) => match.index >= range.start && match.index < range.end)) continue;
+      let end = match.index + match[0].length;
+      const tail = source.slice(end, end + 10000);
+      let row = '';
+      // Balance nested rows so the first item's closing tag cannot truncate the legend.
+      if (/^\s*<row\b[^>]*>/i.test(tail)) {
+        let depth = 0;
+        for (const tag of tail.matchAll(/<\/?row\b[^>]*>/gi)) {
+          if (/^<\//.test(tag[0])) depth--;
+          else if (!/\/\s*>$/.test(tag[0])) depth++;
+          if (depth === 0) { row = tail.slice(0, tag.index + tag[0].length); break; }
+        }
+      }
+      const legend = svgLegendItems(row).length ? row : '';
+      end += legend.length;
+      items.push({source:source.slice(match.index, end),svg:match[0],legend,start:match.index,end});
+    }
+    return items;
+  }
+
+  // Apply diagram replacements while retaining the surrounding message prose.
+  function replaceSvgDiagrams(text, replace) {
+    let output = '', cursor = 0;
+    for (const item of svgDiagrams(text)) {
+      output += text.slice(cursor, item.start) + replace(item);
+      cursor = item.end;
+    }
+    return output + text.slice(cursor);
+  }
+
+  // Append a centered vector legend using the same coordinates as the diagram.
+  function withSvgLegend(svg, legend) {
+    const items = svgLegendItems(legend);
+    if (!items.length) return svg;
+    const doc = new DOMParser().parseFromString(svg, 'image/svg+xml');
+    if (doc.querySelector('parsererror')) return svg;
+    const root = doc.documentElement;
+    const box = (root.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+    if (box.length !== 4 || !box.every(Number.isFinite) || box[2] <= 0 || box[3] <= 0) return svg;
+    const existingLabels = [...root.querySelectorAll('text')].map((node) => node.textContent.trim());
+    if (items.every((item) => existingLabels.includes(item.label))) return svg;
+    const existingLegend = root.querySelector('#cgx-diagram-legend');
+    // Replace a previously truncated legend without extending its bounds a second time.
+    if (existingLegend && box[3] > 24) {
+      existingLegend.remove();
+      const height = Number(root.getAttribute('height'));
+      if (height > 0) root.setAttribute('height', String(height * (box[3] - 24) / box[3]));
+      box[3] -= 24;
+    }
+    const widths = items.map((item) => item.label.length * 3.7 + (item.symbol ? 9 : 0));
+    const total = widths.reduce((sum, value) => sum + value, 0) + (items.length - 1) * 10;
+    const scale = Math.min(1, Math.max(1, box[2] - 16) / total);
+    const baseline = box[1] + box[3] + 14;
+    const group = doc.createElementNS('http://www.w3.org/2000/svg', 'g');
+    group.setAttribute('id', 'cgx-diagram-legend');
+    group.setAttribute('font-family', 'Arial, sans-serif');
+    group.setAttribute('font-size', String(7 * scale));
+    group.setAttribute('font-weight', '400');
+    group.setAttribute('font-style', 'normal');
+    group.setAttribute('text-anchor', 'start');
+    group.setAttribute('stroke', 'none');
+    let x = box[0] + (box[2] - total * scale) / 2;
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index];
+      if (item.symbol) {
+        const symbol = doc.createElementNS('http://www.w3.org/2000/svg', item.symbol.kind === 'cross' ? 'path' : item.symbol.kind === 'box' ? 'rect' : 'circle');
+        if (item.symbol.kind === 'cross') {
+          symbol.setAttribute('d', `M${x} ${baseline - 5 * scale}l${4 * scale} ${4 * scale}m0 ${-4 * scale}l${-4 * scale} ${4 * scale}`);
+          symbol.setAttribute('stroke', item.symbol.color);
+          symbol.setAttribute('stroke-width', String(.7 * scale));
+          symbol.setAttribute('fill', 'none');
+        } else if (item.symbol.kind === 'box') {
+          symbol.setAttribute('x', String(x));
+          symbol.setAttribute('y', String(baseline - 5 * scale));
+          symbol.setAttribute('width', String(4 * scale));
+          symbol.setAttribute('height', String(4 * scale));
+          symbol.setAttribute('fill', item.symbol.color);
+        } else {
+          symbol.setAttribute('cx', String(x + 2 * scale));
+          symbol.setAttribute('cy', String(baseline - 3 * scale));
+          symbol.setAttribute('r', String(2 * scale));
+          symbol.setAttribute('fill', item.symbol.color);
+        }
+        group.appendChild(symbol);
+      }
+      const label = doc.createElementNS('http://www.w3.org/2000/svg', 'text');
+      label.setAttribute('x', String(x + (item.symbol ? 9 * scale : 0)));
+      label.setAttribute('y', String(baseline));
+      label.setAttribute('fill', '#6b7280');
+      label.textContent = item.label;
+      group.appendChild(label);
+      x += (widths[index] + 10) * scale;
+    }
+    root.appendChild(group);
+    root.setAttribute('viewBox', `${box[0]} ${box[1]} ${box[2]} ${box[3] + 24}`);
+    const height = Number(root.getAttribute('height'));
+    if (height > 0) root.setAttribute('height', String(height * (box[3] + 24) / box[3]));
+    return new XMLSerializer().serializeToString(root);
+  }
+
+  // Resolve SVG markup through the shared template grammar before sanitizing it.
+  function resolveSvgSource(input) {
+    try {
+      let source = String(input || '');
+      if (source.length > 200000) return '';
+      const diagram = svgDiagrams(source)[0];
+      const legend = diagram?.source === source ? diagram.legend : '';
+      if (legend) source = diagram.svg;
+      const expanded = CGXRich.expand(source, true);
+      if (expanded.unsupported) return '';
+      const safe = safeInlineSvg(expanded.source);
+      if (!safe) return '';
+      const doc = new DOMParser().parseFromString(safe, 'image/svg+xml');
+      const root = doc.documentElement;
+      const box = (root.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+      // Standalone assets have deterministic dimensions, color, and typography.
+      if (box.length === 4 && box.every(Number.isFinite) && box[2] > 0 && box[3] > 0) {
+        root.setAttribute('width', String(box[2]));
+        root.setAttribute('height', String(box[3]));
+      }
+      if (!root.hasAttribute('color')) root.setAttribute('color', '#111827');
+      if (!root.hasAttribute('font-family')) root.setAttribute('font-family', 'Arial, sans-serif');
+      return withSvgLegend(new XMLSerializer().serializeToString(root), legend);
+    } catch (_) { return ''; }
+  }
+
   // Preserve simple inline diagrams in HTML while allowing only basic SVG
   // drawing elements and presentation/geometry attributes from response text.
   function safeInlineSvg(svg) {
-    const tags = new Set(["svg", "g", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "tspan"]);
-    const attrs = new Set(["xmlns", "viewBox", "width", "height", "x", "y", "x1", "x2", "y1", "y2", "cx", "cy", "r", "rx", "ry", "d", "points", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "opacity", "transform", "font-size", "text-anchor"]);
-    return String(svg || "").replace(/<\/?([\w:-]+)\b([^>]*)>/g, (whole, rawTag, rawAttrs) => {
-      const tag = rawTag.toLowerCase();
-      if (!tags.has(tag)) return "";
-      if (whole.startsWith("</")) return `</${tag}>`;
-      const safeAttrs = [];
-      for (const match of rawAttrs.matchAll(/([\w:-]+)\s*=\s*(["'])(.*?)\2/gs)) {
-        const name = match[1];
-        const value = match[3];
-        if (!attrs.has(name) || /[<>]|javascript:|https?:/i.test(value)) continue;
-        safeAttrs.push(`${name}="${esc(value)}"`);
+    const source = String(svg || "");
+    if (/<!DOCTYPE|<!ENTITY|\{[#/:]|\{[\s\S]*?\}/i.test(source)) return "";
+    const doc = new DOMParser().parseFromString(source, "image/svg+xml");
+    if (doc.querySelector("parsererror") || doc.documentElement.localName !== "svg") return "";
+    const tags = new Set(["svg", "g", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "tspan", "defs", "clipPath", "mask", "marker", "linearGradient", "radialGradient", "stop", "title", "desc", "use"]);
+    const attrs = new Set(["xmlns", "id", "viewBox", "preserveAspectRatio", "width", "height", "x", "y", "dx", "dy", "x1", "x2", "y1", "y2", "cx", "cy", "r", "fx", "fy", "rx", "ry", "d", "points", "fill", "fill-opacity", "fill-rule", "clip-rule", "stroke", "stroke-opacity", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "opacity", "transform", "font-size", "font-family", "font-weight", "font-style", "text-anchor", "dominant-baseline", "alignment-baseline", "letter-spacing", "color", "visibility", "display", "clip-path", "mask", "marker-start", "marker-mid", "marker-end", "markerWidth", "markerHeight", "refX", "refY", "orient", "markerUnits", "gradientUnits", "gradientTransform", "offset", "stop-color", "stop-opacity", "href"]);
+    const aliases = {fillOpacity:'fill-opacity',fillRule:'fill-rule',clipRule:'clip-rule',strokeOpacity:'stroke-opacity',strokeWidth:'stroke-width',strokeDasharray:'stroke-dasharray',strokeDashoffset:'stroke-dashoffset',strokeLinecap:'stroke-linecap',strokeLinejoin:'stroke-linejoin',strokeMiterlimit:'stroke-miterlimit',fontSize:'font-size',fontWeight:'font-weight',fontFamily:'font-family',fontStyle:'font-style',textAnchor:'text-anchor',dominantBaseline:'dominant-baseline',alignmentBaseline:'alignment-baseline',letterSpacing:'letter-spacing',clipPath:'clip-path',markerStart:'marker-start',markerMid:'marker-mid',markerEnd:'marker-end',stopColor:'stop-color',stopOpacity:'stop-opacity'};
+    // Rebuild the allowed tree; discarded elements never leave executable content.
+    const clean = (node) => {
+      if (!tags.has(node.localName)) { node.remove(); return; }
+      for (const attr of [...node.attributes]) {
+        const name = Object.hasOwn(aliases, attr.name) ? aliases[attr.name] : attr.name;
+        const value = attr.value;
+        const localReference = /^#[A-Za-z_][\w:.-]*$/.test(value);
+        const safePaint = !/url\s*\(/i.test(value) || /^url\(\s*#[A-Za-z_][\w:.-]*\s*\)$/.test(value);
+        if (!attrs.has(name) || (name === "xmlns" ? value !== "http://www.w3.org/2000/svg" : /[<>\\]|(?:https?:|data:|javascript:|\/\/)/i.test(value)) || !safePaint || (name === "href" && !localReference)) node.removeAttributeNode(attr);
+        else if (name !== attr.name) { node.removeAttributeNode(attr); node.setAttribute(name, value); }
       }
-      return `<${tag}${safeAttrs.length ? ` ${safeAttrs.join(" ")}` : ""}${/\/\s*>$/.test(whole) ? " />" : ">"}`;
-    });
+      for (const child of [...node.children]) clean(child);
+    };
+    clean(doc.documentElement);
+    doc.documentElement.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    return new XMLSerializer().serializeToString(doc.documentElement);
   }
 
   // ---------- Parcours de l’arbre ----------
@@ -255,7 +442,7 @@
     } else if (typeof value === "object") {
       const url = value.url || value.link || value.href || value.canonical_url;
       if (typeof url === "string" && /^https?:\/\//i.test(url) && isArchiveSafeUrl(url)) {
-        out.push({ url: cleanUrl(url), title: value.title || value.name || "", label: value.attribution || hostOf(url) || value.title || "source" });
+        out.push({ url: cleanUrl(url), title: value.title || value.name || "", label: value.attribution || value.label || hostOf(url) || value.title || "source" });
       } else {
         for (const child of Object.values(value)) linksInData(child, out, depth + 1);
       }
@@ -330,211 +517,49 @@
         let ids = refId ? [refId] : [];
         if (rawIds) { try { ids = JSON.parse(rawIds); } catch (_) {} }
         const links = resolveCitationLinks(ids, refs, extraData);
-        return links.map((link) => `[${mdLabel(link.title || link.label || hostOf(link.url))}](${mdUrl(cleanUrl(link.url))})`).join(", ");
+        return links.map((link) => {
+          const label = link.label && link.label !== link.title ? link.label : hostOf(link.url) || link.title || 'Source';
+          const title = link.title ? ` "${String(link.title).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\s+/g, ' ')}"` : '';
+          return `[${mdLabel(label)}](${mdUrl(cleanUrl(link.url))}${title})`;
+        }).join(", ");
       });
   }
 
-  function dedentRichComponentMarkup(text) {
-    const lines = String(text || "").split("\n");
-    const componentTag = /<\/?(box|row|text|title|divider|caption|list|list-item)\b[^>]*>/gi;
-    let depth = 0;
-    return lines.map((line) => {
-      const insideComponent = depth > 0;
-      const normalized = insideComponent ? line.trimStart() : line;
-      for (const match of line.matchAll(componentTag)) {
-        const tag = match[0];
-        if (/^<\//.test(tag)) depth = Math.max(0, depth - 1);
-        else if (!/\/>$/.test(tag)) depth += 1;
-      }
-      return normalized;
-    }).join("\n");
-  }
-
-  function preprocessRichComponents(text, refs = [], extraData = null, ctx = null) {
-    if (extraData && extraData.jexRichHtml) {
-      return preprocessJexRichComponents(text, refs, extraData, ctx);
+  // Expand complete document templates before extracting their diagram assets.
+  function expandRichSource(input) {
+    const result = CGXRich.expand(String(input || ''));
+    if (result.unsupported && /\{#(?:each|if)\b/.test(replaceSvgDiagrams(result.source, () => ''))) {
+      const runs = [...result.source.matchAll(/`+/g)].map((match) => match[0].length);
+      const fence = '`'.repeat(Math.max(3, ...runs) + 1);
+      return {...result,source:`Rich content could not be resolved. Original source is preserved:\n\n${fence}text\n${result.source}\n${fence}\n`};
     }
-    let out = dedentRichComponentMarkup(preprocessSourceComponents(text, refs, extraData));
-    // ChatGPT sometimes serializes Markdown table row breaks as HTML <br>
-    // tags. Markdown parsers require actual newlines between table rows.
-    out = out.replace(/<br\s*\/?>[ \t]*(?=\|)/gi, "\n");
-    out = out.replace(/<Cite\b[^>]*\brefs=\{(\[[\s\S]*?\])\}\s*\/?\s*>/g, (_match, rawIds) => {
-      let ids = [];
-      try { ids = JSON.parse(rawIds); } catch (_) {}
-      const links = resolveCitationLinks(ids, refs, extraData);
-      if (links.length) return ` (Sources: ${links.map((link) => `[${mdLabel(link.title || link.label)}](${mdUrl(link.url)})`).join(", ")})`;
-      return " (Citation links could not be resolved from the data available to the exporter.)";
-    });
-
-    out = out.replace(/\{#each\s+Array\.from\(\{\s*length\s*:\s*(\d+)\s*\}\)[\s\S]*?\{\/each\}/g, (block, rawCount) => {
-      const count = Number(rawCount);
-      const highlighted = new Set([...block.matchAll(/i\s*===\s*(\d+)/g)].map((match) => Number(match[1])));
-      const filled = count ? Math.round(Math.min(count, highlighted.size) * 12 / count) : 0;
-      return `\n\nDiagram: ${"█".repeat(filled)}${"░".repeat(12 - filled)} (${highlighted.size} of ${count} blocks highlighted).\n\n`;
-    });
-    out = out.replace(/<box\b([^>]*?)\bwidth=["']([\d.]+)%["'][^>]*\/?\s*>/gi, (_match, attrs, rawPercent) => {
-      const percent = Math.max(0, Math.min(100, Number(rawPercent)));
-      if (extraData && extraData.jexCompactHtml) {
-        const rawColor = attrs.match(/\bbackground=["']([^"']+)["']/i)?.[1] || "#64748B";
-        const color = /^#[0-9a-f]{3,8}$/i.test(rawColor) ? rawColor : "#64748B";
-        return `\n\n<div style="height:8px;width:100%;border-radius:999px;background:linear-gradient(90deg,${color} ${percent}%,#27272a ${percent}%);"></div>\n\n`;
-      }
-      return `Relative throughput: ${percent}%`;
-    });
-    const asyncImages = extraData && extraData.message && extraData.message.metadata && extraData.message.metadata.cgx_dom_async_images || [];
-    const usedAsyncImages = new Set();
-    out = out.replace(/<AsyncImage\b([^>]*)\/?\s*>/gi, (_match, attrs) => {
-      const query = attrs.match(/\bquery\s*=\s*["']([^"']*)["']/i)?.[1];
-      let imageIndex = asyncImages.findIndex((candidate, index) => !usedAsyncImages.has(index) && candidate.query === query);
-      if (imageIndex < 0) imageIndex = asyncImages.findIndex((_candidate, index) => !usedAsyncImages.has(index));
-      const image = imageIndex >= 0 ? asyncImages[imageIndex] : null;
-      if (image && image.url && ctx) {
-        usedAsyncImages.add(imageIndex);
-        const placeholder = ctx.image([image.url], false);
-        return `\n\n![${mdLabel(image.alt || "Generated illustration")}](${placeholder})\n\n`;
-      }
-      const alt = image && image.alt || query;
-      return alt ? `\n\n*Illustration unavailable: ${alt.trim()}*\n\n` : "";
-    });
-    out = out.replace(/<divider\b[^>]*\/?\s*>/gi, "\n\n---\n\n");
-    out = out.replace(/<list\b[^>]*\bmarker=["']number["'][^>]*>([\s\S]*?)<\/list>/gi, (_match, body) => {
-      let number = 0;
-      return body.replace(/<list-item\b[^>]*>([\s\S]*?)<\/list-item>/gi, (_item, content) => `${++number}. ${content.trim()}\n`);
-    });
-    out = out.replace(/<list\b[^>]*>([\s\S]*?)<\/list>/gi, (_match, body) =>
-      body.replace(/<list-item\b[^>]*>([\s\S]*?)<\/list-item>/gi, (_item, content) => `- ${content.trim()}\n`)
-    );
-    out = out.replace(/<caption\b[^>]*>([\s\S]*?)<\/caption>/gi, (_match, body) => `\n\n*${body.trim()}*\n\n`);
-    out = out.replace(/<title\b[^>]*>([\s\S]*?)<\/title>/gi, (_match, body) => `**${body.trim()}**`);
-    out = out.replace(/<row\b([^>]*)>([\s\S]*?)<\/row>/gi, (_match, attrs, body) => {
-      if (/\bjustify=["']between["']/i.test(attrs) && !/<(?:AsyncImage|list)\b/i.test(body)) {
-        const inline = body.trim().replace(/\*\*\*\*/g, "** | **").replace(/\s*\n\s*/g, " | ").replace(/(?:\s*\|\s*){2,}/g, " | ").replace(/\s+/g, " ");
-        return `\n\n${inline}\n\n`;
-      }
-      return `\n${body.trim()}\n`;
-    });
-    out = out.replace(/<\/?(?:box|text)\b[^>]*>/gi, "\n");
-    out = out.replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, "\n\n");
-    return out;
+    return result;
   }
 
-  // Keep ChatGPT's rich cards in Joplin's Markdown note as ordinary inline
-  // HTML. Joplin renders HTML inside Markdown notes, and JEX resource paths
-  // are rewritten later by content.js just like Markdown image paths.
-  function preprocessJexRichComponents(text, refs = [], extraData = null, ctx = null) {
-    let source = dedentRichComponentMarkup(preprocessSourceComponents(text, refs, extraData));
-    const generatedHtml = new Map();
-    const keepHtml = (value) => {
-      const token = `CGXJEXHTML${generatedHtml.size}Z`;
-      generatedHtml.set(token, value);
-      return token;
-    };
-    source = source.replace(/<Cite\b[^>]*\brefs=\{(\[[\s\S]*?\])\}\s*\/?\s*>/g, (_m, raw) => {
-      let ids = []; try { ids = JSON.parse(raw); } catch (_) {}
-      const links = resolveCitationLinks(ids, refs, extraData);
-      return links.length ? links.map((link) => `[${mdLabel(link.title || link.label)}](${mdUrl(link.url)})`).join(" · ") : "";
-    });
-    const asyncImages = extraData?.message?.metadata?.cgx_dom_async_images || [];
-    const usedImages = new Set();
-    source = source.replace(/<AsyncImage\b([^>]*)\/?\s*>/gi, (_m, attrs) => {
-      const query = attrs.match(/\bquery\s*=\s*["']([^"']*)["']/i)?.[1];
-      let index = asyncImages.findIndex((item, i) => !usedImages.has(i) && item.query === query);
-      if (index < 0) index = asyncImages.findIndex((_item, i) => !usedImages.has(i));
-      const image = index >= 0 ? asyncImages[index] : null;
-      if (!image?.url || !ctx) return image?.alt || query || "";
-      usedImages.add(index);
-      const maxWidthRaw = attrs.match(/\bmaxWidth\s*=\s*["']([^"']+)["']/i)?.[1] || "";
-      const maxWidth = /^(?:\d+(?:\.\d+)?)(?:px|em|rem|%)$/.test(maxWidthRaw) ? maxWidthRaw : "";
-      const ratioRaw = attrs.match(/\baspectRatio\s*=\s*["']([^"']+)["']/i)?.[1] || "";
-      const ratioMatch = ratioRaw.match(/^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/);
-      const ratio = ratioMatch ? `${ratioMatch[1]}/${ratioMatch[2]}` : "";
-      return keepHtml(`<img src="${ctx.image([image.url], false)}" alt="${esc(image.alt || query || "Generated illustration")}" style="display:block;width:100%;${maxWidth ? `max-width:${maxWidth};` : ""}${ratio ? `aspect-ratio:${ratio};` : ""}height:auto;object-fit:cover;border-radius:12px;">`);
-    });
-    source = source.replace(/\{#each\s+Array\.from\(\{\s*length\s*:\s*(\d+)\s*\}\)[\s\S]*?\{\/each\}/g, (block, countText) => {
-      const count = Number(countText);
-      const highlighted = new Set([...block.matchAll(/i\s*===\s*(\d+)/g)].map((m) => Number(m[1])));
-      const percent = count ? Math.round(Math.min(count, highlighted.size) * 100 / count) : 0;
-      return keepHtml(`<div style="display:flex;gap:3px;margin:8px 0;">${Array.from({length:Math.min(count, 60)}, (_x, i) => `<span style="display:block;flex:1;height:12px;border-radius:2px;background:${highlighted.has(i) ? "#16A34A" : "#64748B"};opacity:${highlighted.has(i) ? "1" : ".3"};"></span>`).join("")}</div><small>${percent}% highlighted (${highlighted.size} of ${count})</small>`);
-    });
-
-    const cssLength = (value) => {
-      if (/^\d+(?:\.\d+)?$/.test(value || "")) return `${Number(value) * 4}px`;
-      return /^(?:\d+(?:\.\d+)?)(?:px|em|rem|%)$/.test(value || "") ? value : "";
-    };
-    const stylesFor = (tag, attrs) => {
-      const get = (name) => attrs.match(new RegExp(`\\b${name}\\s*=\\s*(?:["']([^"']*)["']|\\{([^}]*)\\})`, "i"))?.slice(1).find((value) => value != null) || "";
-      if (tag === "box") {
-        const styles = ["box-sizing:border-box", "display:flex", "flex-direction:column"];
-        const gap = get("gap"); if (gap) styles.push(`gap:${cssLength(gap) || `calc(var(--spacing, 1rem) * ${Number(gap) || 1})`}`);
-        if (/\bborder(?:\s|=|$)/i.test(attrs) && get("border") !== "false") styles.push("border:1px solid #3f3f46");
-        if (get("radius")) styles.push(`border-radius:${get("radius") === "full" ? "9999px" : "12px"}`);
-        if (get("padding") || get("p")) styles.push(`padding:${cssLength(get("padding") || get("p")) || "16px"}`);
-        if (get("background")) styles.push(`background:${get("background").includes("tertiary") ? "#27272a" : /^#[0-9a-f]{3,8}$/i.test(get("background")) ? get("background") : "transparent"}`);
-        if (get("flex")) styles.push(`flex:${/^\d+(?:\.\d+)?$/.test(get("flex")) ? get("flex") : cssLength(get("flex"))}`);
-        if (get("width")) styles.push(`width:${cssLength(get("width"))}`);
-        if (get("height")) styles.push(`height:${cssLength(get("height"))}`);
-        if (/\bclip\b/i.test(attrs)) styles.push("overflow:hidden");
-        return styles.join(";");
-      }
-      if (tag === "row") return `display:flex;align-items:${get("align") === "start" ? "flex-start" : "center"};justify-content:${get("justify") === "between" ? "space-between" : "flex-start"};gap:${cssLength(get("gap")) || "12px"};flex-wrap:wrap`;
-      if (tag === "divider") return "border:0;border-top:1px solid #3f3f46;margin:16px 0";
-      if (tag === "title") return `font-size:${get("size") === "lg" ? "1.15em" : "1em"};font-weight:700;color:${get("color") === "success" ? "#22c55e" : "inherit"}`;
-      if (tag === "text" || tag === "caption") return `color:${get("color") === "secondary" ? "#a1a1aa" : "inherit"};font-size:${get("size") === "sm" ? ".9em" : "inherit"}`;
-      if (tag === "code") return "font-family:monospace;background:#27272a;padding:2px 5px;border-radius:4px";
-      return "";
-    };
-    const tagRe = /<(\/?)(box|row|text|title|divider|caption|list|list-item|bold|italic|code|link)\b([^>]*?)\s*(\/?)>/gi;
-    let html = "", cursor = 0;
-    const renderText = (chunk) => {
-      if (!chunk) return "";
-      let s = esc(chunk).replace(/\*\*(.+?)\*\*/gs, "<strong>$1</strong>").replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "<em>$1</em>");
-      s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => `<a href="${esc(url)}">${label}</a>`);
-      return s.split(/\n{2,}/).map((paragraph) => {
-        const lines = paragraph.split("\n"), parts = [];
-        let bullets = [];
-        const flushBullets = () => {
-          if (bullets.length) parts.push(`<ul style="margin:8px 0;padding-left:1.4em;">${bullets.map((line) => `<li style="margin:4px 0;">${line.replace(/^\s*[-*]\s+/, "")}</li>`).join("")}</ul>`);
-          bullets = [];
-        };
-        let prose = [];
-        const flushProse = () => { if (prose.length) parts.push(prose.join("<br>")); prose = []; };
-        for (const line of lines) {
-          if (/^\s*[-*]\s+/.test(line)) { flushProse(); bullets.push(line); }
-          else { flushBullets(); if (line.trim()) prose.push(line.trim()); }
-        }
-        flushProse(); flushBullets();
-        return parts.join("");
-      }).filter(Boolean).join("\n");
-    };
-    for (const match of source.matchAll(tagRe)) {
-      const [raw, closing, tagName, rawAttrs, selfClosing] = match;
-      html += renderText(source.slice(cursor, match.index));
-      const tag = tagName.toLowerCase();
-      const attrs = rawAttrs || "";
-      if (tag === "divider") html += `<hr style="${stylesFor(tag, attrs)}">`;
-      else if (closing) html += `</${tag === "row" || tag === "box" ? "div" : tag === "caption" ? "p" : tag === "list-item" ? "li" : tag === "list" ? "ul" : tag === "bold" ? "strong" : tag === "italic" ? "em" : tag === "code" ? "code" : tag === "link" ? "a" : "span"}>`;
-      else {
-        const element = tag === "row" || tag === "box" ? "div" : tag === "caption" ? "p" : tag === "list" ? "ul" : tag === "list-item" ? "li" : tag === "bold" ? "strong" : tag === "italic" ? "em" : tag === "code" ? "code" : tag === "link" ? "a" : "span";
-        const href = tag === "link" ? attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i)?.[1] : "";
-        const safeHref = href && /^(?:https?:\/\/|mailto:|#)/i.test(href) ? ` href="${esc(href)}"` : "";
-        html += `<${element}${safeHref}${stylesFor(tag, attrs) ? ` style="${stylesFor(tag, attrs)}"` : ""}>`;
-        if (selfClosing) html += `</${element}>`;
-      }
-      cursor = match.index + raw.length;
-    }
-    html += renderText(source.slice(cursor));
-    html = html.replace(/(?:\s*<br>\s*){3,}/g, "<br><br>");
-    for (const [token, markup] of generatedHtml) html = html.split(token).join(markup);
-    return html;
-  }
-
+  // Normalize bindings and writing syntax without flattening structural components.
   function preprocessWritingBlocks(text, refs = [], extraData = null, ctx = null) {
-    return preprocessRichComponents(text, refs, extraData, ctx).replace(/:::writing\{([^}]*)\}\s*([\s\S]*?)\s*:::/g, (_m, meta, body) => {
-      const attrs = {};
-      for (const m of meta.matchAll(/([a-zA-Z_]+)="([^"]*)"/g)) attrs[m[1]] = m[2];
-      const label = attrs.subject || attrs.title || attrs.variant || "Writing block";
-      return `\n\n> **${label}**\n>\n${String(body).trim().split("\n").map((x) => `> ${x}`).join("\n")}\n\n`;
+    const literals = CGXRich.protect(String(text));
+    let source = preprocessSourceComponents(literals.source, refs, extraData);
+    const images = extraData?.message?.metadata?.cgx_dom_async_images || [];
+    const used = new Set();
+    source = source.replace(/<AsyncImage\b([^>]*)\/?\s*>/gi, (_match, attrs) => {
+      const query = attrs.match(/\bquery\s*=\s*["']([^"']*)["']/i)?.[1] || '';
+      let index = images.findIndex((image, position) => !used.has(position) && image.query === query);
+      if (index < 0) index = images.findIndex((_image, position) => !used.has(position));
+      const image = index >= 0 ? images[index] : null;
+      if (image?.url && ctx) {
+        used.add(index);
+        return `\n\n![${mdLabel(image.alt || query || 'Illustration')}](${ctx.image([image.url], false)})\n\n`;
+      }
+      return query ? `\n\n*Illustration unavailable: ${query.trim()}*\n\n` : '';
     });
+    source = source.replace(/:::writing\{([^}]*)\}\s*([\s\S]*?)\s*:::/g, (_match, metadata, body) => {
+      const attrs = {};
+      for (const match of metadata.matchAll(/([a-zA-Z_]+)="([^"]*)"/g)) attrs[match[1]] = match[2];
+      const label = attrs.subject || attrs.title || 'Writing';
+      return `\n\n<WritingBlock title="${esc(label)}">\n${body}\n</WritingBlock>\n\n`;
+    });
+    return literals.restore(source.replace(/<br\s*\/?>[ \t]*(?=\|)/gi, '\n'));
   }
 
   function fileRefInfo(ref) {
@@ -551,7 +576,7 @@
   }
 
   function renderRichText(text, refs, ctx, messageId = null, metadata = null) {
-    text = preprocessWritingBlocks(text, refs, metadata, ctx);
+    text = preprocessWritingBlocks(expandRichSource(text).source, refs, metadata, ctx);
     // Sandbox links are files generated by ChatGPT. Replace them with a file
     // marker so content.js can try sandbox endpoints, then keep the original
     // link if no endpoint is available for the account.
@@ -570,8 +595,26 @@
 
     // Markdown stays portable and tag-free; the paired HTML export keeps a
     // sanitized vector diagram instead of showing its SVG source as text.
-    src = src.replace(/<svg\b[\s\S]*?<\/svg\s*>/gi, (svg) => token(safeInlineSvg(svg), true));
-    md = md.replace(/<svg\b[\s\S]*?<\/svg\s*>/gi, "\n\n[Diagram available in the HTML export.]\n\n");
+    const captured = metadata?.message?.metadata?.cgx_dom_diagrams || [];
+    const diagramMarkdown = [];
+    // Prefer resolved browser geometry, and make unsupported templates explicit.
+    src = replaceSvgDiagrams(src, (diagram) => {
+      const capture = captured.find((item) => item.source === diagram.source);
+      const clean = capture?.svg ? safeInlineSvg(capture.svg) : resolveSvgSource(diagram.source);
+      if (!clean) {
+        const notice = "Diagram unavailable: the exporter found no complete SVG source or matching rendered diagram.";
+        diagramMarkdown.push(`\n\n[${notice}]\n\n`);
+        return token(`<p class="diagram-unavailable">${notice}</p>`, true);
+      }
+      const vector = ctx.image([`data:image/svg+xml;charset=utf-8,${encodeURIComponent(clean)}`], false);
+      const raster = capture?.png ? ctx.image([capture.png], false) : vector;
+      const legendLabels = svgLegendItems(diagram.legend).map((item) => item.label).join('; ');
+      const alt = legendLabels ? `Diagram. ${legendLabels}` : 'Diagram';
+      diagramMarkdown.push(`\n\n![${mdLabel(alt)}](${raster})\n\n`);
+      return token(`<figure class="diagram"><a href="${vector}"><img src="${raster}" alt="${esc(alt)}" style="max-width:100%;height:auto"></a></figure>`, true);
+    });
+    let diagramIndex = 0;
+    md = replaceSvgDiagrams(md, () => diagramMarkdown[diagramIndex++]);
 
     const sorted = refs
       .filter((r) => r && typeof r.matched_text === "string" && PUA.test(r.matched_text))
@@ -680,8 +723,9 @@
       src = src.split(ref.matched_text).join(srcOut);
     }
 
-    md = sanitizeMarkdownLinks(clean(md)).replace(/ {2,}\(\[/g, " ([").replace(/\n{3,}/g, "\n\n").trim();
-    let html = markedLib.parse(sanitizeMarkdownLinks(clean(src)).replace(/ {2,}(CGXT\d+Z)/g, " $1").trim());
+    md = CGXRich.renderComponents(md, 'md', {htmlAllowed:!!metadata?.mdHtml});
+    md = sanitizeMarkdownLinks(clean(md)).replace(/ {2,}\(\[/g, " ([").replace(/\n{3,}/g, "\n\n").replace(/^\n+|\n+$/g, '');
+    let html = CGXRich.renderComponents(sanitizeMarkdownLinks(clean(src)).replace(/ {2,}(CGXT\d+Z)/g, " $1").replace(/^\n+|\n+$/g, ''), "html");
     for (const [t, h] of tokens) html = html.split(`<p>${t}</p>`).join(h).split(t).join(h);
     html = html.replace(/<table>/g, '<div class="table-wrap"><table>').replace(/<\/table>/g, "</table></div>");
     return { md, html };
@@ -724,6 +768,7 @@
         // message-level citation/model-data bindings without exporting them.
         const r = renderRichText(text, refs, ctx, msg.id || null, {
           message: msg,
+          mdHtml: !!options.mdHtml,
           conversation: options.citationData || null,
           jexRichHtml: !!options.jexRichHtml,
           jexCompactHtml: !!options.jexCompactHtml,
@@ -1202,5 +1247,5 @@ footer code{overflow-wrap:anywhere}
     };
   }
 
-  globalThis.CGX = { createContext, buildTurns, branchLeaves, toMarkdown, toHtml, indexHtml, safeName, formatDate, isArchiveSafeUrl, sanitizeMarkdownLinks };
+  globalThis.CGX = { createContext, buildTurns, branchLeaves, toMarkdown, toHtml, indexHtml, safeName, formatDate, isArchiveSafeUrl, sanitizeMarkdownLinks, safeInlineSvg, resolveSvgSource, svgDiagrams, withSvgLegend, expandRichSource };
 })();

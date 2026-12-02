@@ -1,3 +1,11 @@
+// ---------------------------------------------------------------------------
+// Description   : Manage ChatGPT export options and the page connector.
+// Context       : ChatGPT Markdown Export extension toolbar interface.
+// Author        : Greg Tate & coding agent
+// Last Modified : 2026-12-02
+// Revision History:
+//   2026-12-02 - Load the shared rich-content parser before the renderer.
+// ---------------------------------------------------------------------------
 const api = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
 const btnCurrent = $("current");
@@ -376,6 +384,7 @@ infoButtons.forEach((button) => {
 const CONTENT_SCRIPT_FILES = [
   "lib/marked.umd.js",
   "src/zip.js",
+  "src/rich-content.js",
   "src/render.js",
   "src/content.js",
   "src/picker.js"

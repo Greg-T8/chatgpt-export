@@ -164,10 +164,24 @@ Private reasoning and hidden internal tool calls are not exported: only content 
 
 ## Version
 
-Current version: **0.6.59**
+Current version: **0.6.66**
 
-Version **0.6.59** converts ChatGPT's JSX-style source links and citations into usable links in Markdown, HTML, and JEX exports. Inline SVG diagrams are preserved in HTML with a restricted element and attribute set; pure Markdown points readers to the HTML export for those diagrams.
+Version **0.6.66** uses shared parsers for document templates, components, and SVG source. It preserves XML-style writing blocks, expands loops around cards and diagrams, and supports conditional branches and labels. Cards, palette rows, and all generated diagram states retain their structure. Unsupported outer templates preserve their original source explicitly. See the [release notes](RELEASE_NOTES.md) and [browser regression checks](tests/README.md).
 
-This version clarifies that pinned conversations and projects are included in the optional post-export deletion behavior; pinning does not protect them. It also clarifies the deletion sequence and warning. Visible project conversation links are scanned directly from the sidebar, including pinned projects.
+Version **0.6.65** preserves complete legends containing nested rows, including disconnected markers. Citation links use source labels and retain full article titles as hover text.
+
+Version **0.6.64** includes adjacent diagram legends in SVG and PNG assets. Supported legend rows preserve symbols, semantic colors, and horizontally aligned labels, including active-path and disconnected markers.
+
+Version **0.6.63** renders SVG source templates containing literal arrays, object properties, arithmetic, and nested loops without relying on browser diagram capture. It normalizes SVG presentation attributes and prepares SVG and PNG assets before rendering the export. Unsupported expressions still produce an explicit notice. See the [release notes](RELEASE_NOTES.md) for supported behavior and validation.
+
+Version **0.6.62** discovers diagram answers by unique prose when the page omits legacy assistant role attributes. Discovery and capture include accessible frames and open shadow roots.
+
+Version **0.6.61** improves diagram message matching when browser and API IDs differ, handles wrapped conversation responses during capture, and adds diagnostics for diagrams that cannot be matched or accessed.
+
+Version **0.6.60** preserves SVG labels and presentation attributes and captures rendered diagrams from the open conversation when accessible. Captured diagrams include SVG assets and PNG copies when rasterization succeeds. Unsupported diagram templates produce an explicit notice. See the [release notes](RELEASE_NOTES.md) for changes, validation, and limitations.
+
+Version **0.6.59** introduced conversion of ChatGPT's JSX-style source links and citations into usable links in Markdown, HTML, and JEX exports, along with initial inline SVG support in HTML.
+
+Version **0.6.59** also clarified that pinned conversations and projects are included in the optional post-export deletion behavior; pinning does not protect them. It clarified the deletion sequence and warning. Visible project conversation links are scanned directly from the sidebar, including pinned projects.
 
 Earlier `0.6.39` changes include removing em dashes from project text and the extension interface, shortening the manifest description to meet Chrome Web Store's 132-character limit, updating the extension icon, improving selected conversation deletion during a history scan, de-duplicating deleted conversations, and clarifying that a deletion request may take up to 10 minutes to disappear from ChatGPT history. The picker avoids dynamic `innerHTML` assignment, and Firefox minimum versions match the declared manifest capabilities.
