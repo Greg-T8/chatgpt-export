@@ -6,5 +6,5 @@ exports/
 __pycache__/
 
 # Ignored directories
-/troubleshooting
+/troubleshooting/
 /dist/
