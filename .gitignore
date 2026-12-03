@@ -5,6 +5,7 @@ conversations/
 exports/
 __pycache__/
 
-# Ignored directories
+# Ignore all dist content except ZIP archives directly in dist.
 /troubleshooting/
-/dist/
+/dist/*
+!/dist/*.zip
