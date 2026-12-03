@@ -164,7 +164,9 @@ Private reasoning and hidden internal tool calls are not exported: only content 
 
 ## Version
 
-Current version: **0.6.67**
+Current version: **0.6.68**
+
+Version **0.6.68** improves rich-content recovery and diagnostics. Unsupported component, chart, and diagram fragments are isolated while surrounding content is preserved, and diagnostic summaries identify issue scope and category without including source text. See the [release notes](RELEASE_NOTES.md) for validation and limitations.
 
 Version **0.6.67** fixes styled text in Markdown tables, resolves supported source link bindings, and renders columns, badges, and additional icons. Site favicon components use a neutral local symbol. See the [release notes](RELEASE_NOTES.md) for validation and limitations.
 

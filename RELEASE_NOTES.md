@@ -1,5 +1,23 @@
 # Release notes
 
+## 0.6.68 (2026-12-03)
+
+### Changed
+
+- Recover unsupported rich-content fragments independently so neighboring prose and supported components remain rendered.
+- Extend diagnostics with bounded issue scope, category, and component summaries. Rich-render diagnostics omit source text and are included in the export diagnostic log when applicable.
+- Render supported chart data as a static table when the chart component itself cannot be rendered.
+
+### Validation
+
+- Browser regression checks passed: 74 rich-content checks and 67 SVG checks.
+- Local replay of supplied conversations verified component, chart, and diagram recovery while preserving surrounding content. A live export with version 0.6.68 remains unverified.
+
+### Limitations
+
+- The renderer supports a bounded markup and expression subset; unsupported constructs may remain in explicit fallback form.
+- The separate HTTP 403 failures for document page-image downloads remain unresolved.
+
 ## 0.6.67 (2026-12-03)
 
 ### Fixed

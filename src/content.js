@@ -2,8 +2,9 @@
 // Description   : Collect and package ChatGPT conversations and media.
 // Context       : ChatGPT Markdown Export extension; no book context applies.
 // Author        : Greg Tate & coding agent
-// Last Modified : 2026-12-02
+// Last Modified : 2026-12-03
 // Revision History:
+//   2026-12-03 - Report categorized rich rendering failures without source data.
 //   2026-12-02 - Expand document templates before preparing diagram assets.
 //   2026-12-02 - Package adjacent diagram legends in SVG and PNG assets.
 //   2026-12-02 - Prepare SVG template assets independently of browser matching.
@@ -57,6 +58,7 @@
   async function jobSleep(ms){const end=Date.now()+Math.max(0,ms);while(Date.now()<end){checkCancelled();await sleep(Math.min(150, end-Date.now()));}checkCancelled();}
   const capabilityState = {};
   const diagnosticEvents = [];
+  const richIssueSummary = new Map();
   const DIAGNOSTIC_LIMIT = 250;
 
   function redactDiagnosticText(value) {
@@ -91,6 +93,7 @@
 
   function resetDiagnostics(kind, opts = null) {
     diagnosticEvents.length=0;
+    richIssueSummary.clear();
     diag('export.start',{kind, options:opts ? {
       format:opts.format||null, md:!!opts.md, html:!!opts.html, images:!!opts.images, files:!!opts.files, json:!!opts.json,
       thinking:!!opts.thinking, embeddedMd:!!opts.embeddedMd, modernEmbeddedMd:!!opts.modernEmbeddedMd, branches:!!opts.branches,
@@ -113,7 +116,7 @@
     return {
       schema:1, extension_version:version, generated_at:new Date().toISOString(),
       page:{origin:location.origin, path:safeDiagnosticPath()}, target:targetDiagnosticSummary(), busy,
-      capabilities:capabilitySnapshot(), events:diagnosticEvents.slice(), ...diagnosticDetails(extra)
+      capabilities:capabilitySnapshot(), events:diagnosticEvents.slice(), rich_issues:[...richIssueSummary.values()], ...diagnosticDetails(extra)
     };
   }
 
@@ -801,7 +804,16 @@
       const captures = [...(message.metadata?.cgx_dom_diagrams || [])];
       const stringParts = (message.content?.parts || []).filter((part) => typeof part === 'string');
       const prepared = (message.content?.content_type === 'text' ? [stringParts.join('\n\n')] : stringParts).map((part) => CGX.expandRichSource(part));
-      if (prepared.some((part) => part.unsupported)) diag('rich.source', {unsupported:true});
+      // Log bounded categories, never expressions, error messages, or source fragments.
+      const issues = prepared.flatMap((part) => part.issues || []);
+      if (issues.length) {
+        for (const issue of issues) {
+          const key = JSON.stringify(issue);
+          if (!richIssueSummary.has(key)) richIssueSummary.set(key, {...issue,count:0});
+          richIssueSummary.get(key).count++;
+        }
+        diag('rich.source', {unsupported:true,issues:issues.slice(0, 30)});
+      }
       const sources = prepared.map((part) => part.source)
         .flatMap((part) => CGX.svgDiagrams(part).map((item) => item.source));
       for (const source of sources) {
@@ -1141,7 +1153,7 @@
       const conv=conversationFromDom(target.id);
       r=await exportConversation(conv.conversation_id,opts,'',{accountId,shared:target.type==='share',shareId:target.type==='share'?target.id:null},conv,(p,label)=>progressPercent(5+p*0.9,label));
     }
-    if(r.imageFailures||r.fileFailures){
+    if(r.imageFailures||r.fileFailures||richIssueSummary.size){
       diag('export.partial',{imageFailures:r.imageFailures,fileFailures:r.fileFailures});
       r.files.push({name:'_diagnostic.log',content:diagnosticLog({result:{image_failures:r.imageFailures,file_failures:r.fileFailures}})});
     }
@@ -1821,7 +1833,8 @@
     busy=true;jobCancelled=false;jobAbortController=new AbortController();activityState=[];liveFailureDetails=[];lastProgressFailureCount=0;progressState={percent:0,label:'Starting export…',done:null,total:null,updatedAt:Date.now()};lastExportState=null;
     const job=msg.type==='cgx-export-current'?exportCurrent(opts):exportAll(opts);
     job.then(async r=>{
-      const hasIssues=!!(r.failed||r.imageFailures||r.fileFailures);
+      r.richFallbacks=richIssueSummary.size > 0;
+      const hasIssues=!!(r.failed||r.imageFailures||r.fileFailures||r.richFallbacks);
       diag('export.complete',{count:r.count||0,failed:r.failed||0,imageFailures:r.imageFailures||0,fileFailures:r.fileFailures||0,parts:r.parts||0});
       const exportedItems=r.exportedItems||[];delete r.exportedItems;
       if(msg.type==='cgx-export-all'&&exportedItems.length){

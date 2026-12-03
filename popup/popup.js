@@ -2,8 +2,9 @@
 // Description   : Manage ChatGPT export options and the page connector.
 // Context       : ChatGPT Markdown Export extension toolbar interface.
 // Author        : Greg Tate & coding agent
-// Last Modified : 2026-12-02
+// Last Modified : 2026-12-03
 // Revision History:
+//   2026-12-03 - Surface diagnostic logs for partial rich rendering.
 //   2026-12-02 - Load the shared rich-content parser before the renderer.
 // ---------------------------------------------------------------------------
 const api = globalThis.browser ?? globalThis.chrome;
@@ -585,6 +586,7 @@ async function run(type, optionOverrides = {}) {
     updateFailureLog(r.failureDetails);
     if (r.imageFailures) text += ` ${r.imageFailures} image(s) could not be downloaded; kept as remote links.`;
     if (r.fileFailures) text += ` ${r.fileFailures} file(s) could not be downloaded.`;
+    if (r.richFallbacks) text += " Some rich content could not be rendered.";
     if (currentOptions().embeddedMd && !currentOptions().modernEmbeddedMd) text += " Self-contained MIME/Base64 Markdown included.";
     if (Array.isArray(r.autoDeleteResults)) {
       const deleted = r.autoDeleteResults.filter((entry) => entry.ok).length;
@@ -597,7 +599,7 @@ async function run(type, optionOverrides = {}) {
       text += ` Project deletion succeeded for ${deleted} project(s).${failedDeletes ? ` ${failedDeletes} project(s) were kept or could not be deleted.` : ""}`;
     }
     showProgress(100);
-    const hasIssues = !!(r.failed || r.imageFailures || r.fileFailures || (r.autoDeleteResults && r.autoDeleteResults.some((entry) => !entry.ok)) || (r.autoDeleteProjectResults && r.autoDeleteProjectResults.some((entry) => !entry.ok)));
+    const hasIssues = !!(r.failed || r.imageFailures || r.fileFailures || r.richFallbacks || (r.autoDeleteResults && r.autoDeleteResults.some((entry) => !entry.ok)) || (r.autoDeleteProjectResults && r.autoDeleteProjectResults.some((entry) => !entry.ok)));
     if (hasIssues) {
       prepareDiagnosticLog({
         remote: r.diagnostics || null,

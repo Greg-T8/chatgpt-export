@@ -4,6 +4,7 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-03
 // Revision History:
+//   2026-12-03 - Isolate rich rendering failures and preserve structured chart data.
 //   2026-12-03 - Render site favicon components as local neutral symbols.
 //   2026-12-03 - Render network icons and contain unknown icon fallbacks.
 //   2026-12-03 - Preserve Markdown tables containing styled text components.
@@ -21,6 +22,13 @@
   const escape = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
   const codePattern = /(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\1[ \t]*(?=\n|$)|$)|(`+)[^\n]*?\2|<\/?[A-Za-z]/g;
   const templatePattern = /`(?:\\[\s\S]|[^`\\])*`/y;
+  const componentTags = new Set(['writingblock','card','row','col','box','grid','grid-item','table','table-row','table-cell','text','title','caption','badge','divider','spacer','checkbox','button','list','list-item','bold','italic','icon','favicon','link','chart','rich-fallback']);
+  const voidComponents = new Set(['divider','spacer','icon','favicon','chart','rich-fallback']);
+  const numericFunctions = new Map([
+    ['floor', [Math.floor, 1, 1]], ['ceil', [Math.ceil, 1, 1]],
+    ['round', [Math.round, 1, 1]], ['trunc', [Math.trunc, 1, 1]],
+    ['abs', [Math.abs, 1, 1]], ['min', [Math.min, 1, 32]], ['max', [Math.max, 1, 32]],
+  ]);
 
   // Share literal-code boundaries with diagram extraction so examples do not become assets.
   function codeRanges(source) {
@@ -56,9 +64,9 @@
   }
 
   // Match nested braces without treating braces inside strings as delimiters.
-  function brace(source, start) {
+  function brace(source, start, limit = source.length) {
     let depth = 0, quote = null;
-    for (let index = start; index < source.length; index++) {
+    for (let index = start; index < limit; index++) {
       const char = source[index];
       if (quote) {
         if (char === '\\') index++;
@@ -94,11 +102,15 @@
     return {raw,start,end:end + 1,tag:header[2].toLowerCase(),closing:!!header[1],selfClosing,attrsStart:header[0].length,attrsEnd:selfClosing ? raw.lastIndexOf('/') : raw.length - 1};
   }
 
-  // Tokenize markup outside template expressions.
-  function* markupTags(source) {
+  // Tokenize braces and markup without following delimiters inside attributes.
+  function* sourceTokens(source) {
     for (let index = 0; index < source.length; index++) {
       if (source[index] === '{') {
-        try { index = brace(source, index).end - 1; } catch (_) { /* Ordinary prose can contain literal braces. */ }
+        try {
+          const value = brace(source, index);
+          yield {...value,start:index};
+          index = value.end - 1;
+        } catch (_) { /* Ordinary prose can contain literal braces. */ }
         continue;
       }
       if (source[index] !== '<') continue;
@@ -107,6 +119,56 @@
       yield tag;
       index = tag.end - 1;
     }
+  }
+
+  // Share the same markup boundaries with template preparation and rendering.
+  function* markupTags(source) {
+    for (const token of sourceTokens(source)) if (token.tag) yield token;
+  }
+
+  // Find components that can be recovered independently of surrounding template blocks.
+  function recoveryRegions(source, prefix) {
+    const stack = [], regions = [], markers = new Map();
+    let svgDepth = 0;
+    const add = (tag, start, end) => {
+      if (regions.length >= 2048) return;
+      const id = regions.length;
+      regions.push({tag,raw:source.slice(start, end)});
+      markers.set(start, (markers.get(start) || '') + `{${prefix}${id}}`);
+      markers.set(end, `{/${prefix}${id}}` + (markers.get(end) || ''));
+    };
+    for (const token of sourceTokens(source)) {
+      const parent = stack.at(-1);
+      if (token.body !== undefined) {
+        const directive = token.body.trim();
+        const opens = /^#(each|if)\b/.exec(directive);
+        const closes = /^\/(each|if)$/.exec(directive);
+        if (opens) stack.push({name:opens[1]});
+        if (closes && parent?.name === closes[1]) stack.pop();
+        continue;
+      }
+      const {tag,start,end,closing,selfClosing} = token;
+      if (tag !== 'svg' && svgDepth) continue;
+      const custom = /^(?:<[A-Z]|<[\w]+-)/.test(token.raw) || /=\s*\{/.test(token.raw);
+      if (tag !== 'svg' && !componentTags.has(tag) && parent?.tag !== tag && !custom) continue;
+      if (closing) {
+        if (parent?.tag !== tag) continue;
+        stack.pop();
+        if (tag === 'svg') svgDepth--;
+        if (parent.recover) add(tag, parent.start, end);
+      } else if (selfClosing || voidComponents.has(tag)) {
+        add(tag, start, end);
+      } else {
+        if (tag === 'svg') svgDepth++;
+        stack.push({tag,start,recover:stack.length < 48});
+      }
+    }
+    let output = '', cursor = 0;
+    for (const [position, marker] of [...markers].sort(([left], [right]) => left - right)) {
+      output += source.slice(cursor, position) + marker;
+      cursor = position;
+    }
+    return {source:output + source.slice(cursor),regions};
   }
 
   // Keep literal quoted attributes distinct from braced expression values.
@@ -162,7 +224,8 @@
       const pattern = source[position] === '`' ? templatePattern : lexer;
       pattern.lastIndex = position;
       const match = pattern.exec(source);
-      if (!match || --budget.operations < 0) throw new Error('Unsupported or excessive template expression');
+      if (--budget.operations < 0) throw new Error('Expression evaluation limit exceeded');
+      if (!match) throw new Error('Unsupported template expression');
       position = pattern.lastIndex;
       if (!/^\s+$/.test(match[0])) tokens.push(match[0]);
     }
@@ -195,13 +258,20 @@
           cursor++;
         }
         expect('}'); node = {kind:'object',fields};
-      } else if (token === 'Math' && tokens[cursor] === '.' && ['floor','ceil','round','trunc'].includes(tokens[cursor + 1]) && tokens[cursor + 2] === '(') {
-        // Accept only fixed numeric rounding operations with one argument.
-        const method = tokens[cursor + 1];
+      } else if (token === 'Math' && tokens[cursor] === '.' && numericFunctions.has(tokens[cursor + 1]) && tokens[cursor + 2] === '(') {
+        // Parse bounded arguments for explicitly registered, pure numeric functions.
+        const [operation, minimum, maximum] = numericFunctions.get(tokens[cursor + 1]);
+        const args = [];
         cursor += 3;
-        const argument = conditional(depth + 1);
+        while (tokens[cursor] !== ')') {
+          if (args.length === maximum) throw new Error('Invalid numeric function arguments');
+          args.push(conditional(depth + 1));
+          if (tokens[cursor] !== ',') break;
+          cursor++;
+        }
         expect(')');
-        node = {kind:'round',method,argument};
+        if (args.length < minimum) throw new Error('Invalid numeric function arguments');
+        node = {kind:'numericCall',operation,args};
       } else if (token === 'Array' && tokens[cursor] === '.' && tokens[cursor + 1] === 'from' && tokens[cursor + 2] === '(') {
         // Recognize only Array.from with a single length object, never arbitrary calls.
         cursor += 3;
@@ -221,6 +291,14 @@
       else throw new Error('Unsupported expression value');
       while (tokens[cursor] === '.' || tokens[cursor] === '[') {
         const access = tokens[cursor++];
+        if (access === '.' && tokens[cursor] === 'toFixed' && tokens[cursor + 1] === '(') {
+          // Handle numeric formatting without dispatching a method on conversation data.
+          cursor += 2;
+          const precision = tokens[cursor] === ')' ? {kind:'literal',value:0} : conditional(depth + 1);
+          expect(')');
+          node = {kind:'fixed',number:node,precision};
+          continue;
+        }
         const key = access === '.' ? {kind:'literal',value:tokens[cursor++]} : conditional(depth + 1);
         if (access === '[') expect(']');
         node = {kind:'property',object:node,key};
@@ -278,11 +356,16 @@
         return values.filter(Boolean).length;
       }
       if (node.kind === 'array') return node.children.map(read);
-      if (node.kind === 'round') {
-        // Reject coercion and non-finite results from numeric rounding.
-        const value = read(node.argument);
-        if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('Rounding requires a finite number');
-        return Math[node.method](value);
+      if (node.kind === 'numericCall') {
+        // Refuse nonnumeric arguments instead of coercing conversation data.
+        const values = node.args.map(read);
+        if (!values.every(Number.isFinite)) throw new Error('Numeric functions require finite numbers');
+        return node.operation(...values);
+      }
+      if (node.kind === 'fixed') {
+        const number = read(node.number), precision = read(node.precision);
+        if (!Number.isFinite(number) || !Number.isInteger(precision) || precision < 0 || precision > 20) throw new Error('Invalid numeric formatting arguments');
+        return number.toFixed(precision);
       }
       if (node.kind === 'object') return Object.assign(Object.create(null), Object.fromEntries(node.fields.map(([key, value]) => [key, read(value)])));
       if (node.kind === 'arrayFrom') {
@@ -365,16 +448,33 @@
     return output + source.slice(cursor);
   }
 
+  // Report stable categories without passing parser errors or conversation data to diagnostics.
+  function failureCategory(error) {
+    const reason = error.message;
+    if (/^(?:Template (?:input|output|expansion|nesting)|Expression (?:nesting|evaluation)|(?:Array|Object) size) limit exceeded$/.test(reason)) return 'limit';
+    if (reason === 'Invalid chart data') return 'structured-data';
+    if (reason === 'Unknown template variable' || reason === 'Unsupported property access') return 'binding';
+    if (reason === 'Template output requires a scalar') return 'attribute-value';
+    if (error instanceof SyntaxError || /^(Unclosed|Unexpected template|Unsupported (?:loop|template declaration))/.test(reason)) return 'syntax';
+    return 'expression';
+  }
+
   // Expand document and SVG templates through one bounded tree walker.
-  function expand(input, strict = false) {
+  function expand(input, strict = false, recover = false) {
     const original = String(input || '');
+    const issues = [];
     try {
       if (original.length > 1000000) throw new Error('Template input limit exceeded');
       const literals = strict ? {source:original,restore:(value) => value} : protect(original, true);
       let source = literals.source;
       if (!strict && !/\{(?:#(?:each|if)|@body)\b|<[A-Za-z][^>]*=\s*\{/.test(source)) return {source:original,unsupported:false};
       if (!strict) source = staticStateBoxes(source);
+      let prefix = 'CGXREGION';
+      while (source.includes(prefix)) prefix += 'X';
+      const regions = recover ? recoveryRegions(source, prefix) : {source,regions:[]};
+      source = regions.source;
       let quoted = '', end = 0;
+      const rewrittenTags = [];
       for (const tag of markupTags(source)) {
         let markup = '', cursor = 0;
         for (const attr of attributeTokens(tag)) {
@@ -386,111 +486,216 @@
           }
           if ((tag.tag === 'cite' && ['refs','ref'].includes(attr.name)) || (tag.tag === 'link' && ['url','href'].includes(attr.name) && attr.kind === 'expression')) continue;
           if (!['expression','literal'].includes(attr.kind)) continue;
-          const type = tag.tag === 'box' && attr.name === 'border' ? '#border' : '#attribute';
+          let type = '#attribute';
+          if (tag.tag === 'box' && attr.name === 'border') type = '#border';
+          if (tag.tag === 'chart' && attr.name === 'content') type = '#chart';
           const value = attr.kind === 'expression' ? `{${type} ${attr.value}}` : escape(attr.value);
           markup += tag.raw.slice(cursor, attr.start) + '"' + value + '"';
           cursor = attr.end;
         }
-        quoted += source.slice(end, tag.start) + markup + tag.raw.slice(cursor);
+        const rewritten = markup + tag.raw.slice(cursor);
+        quoted += source.slice(end, tag.start);
+        if (rewritten !== tag.raw) rewrittenTags.push({start:quoted.length,end:quoted.length + rewritten.length,raw:tag.raw});
+        quoted += rewritten;
         end = tag.end;
       }
       source = quoted + source.slice(end);
+      const rawSpan = (start, end) => {
+        let output = '', cursor = start;
+        for (const tag of rewrittenTags) {
+          if (tag.start < start) continue;
+          if (tag.end > end) break;
+          output += source.slice(cursor, tag.start) + tag.raw;
+          cursor = tag.end;
+        }
+        return output + source.slice(cursor, end);
+      };
       const budget = {operations:200000,iterations:0,size:0};
-      const sequence = (start, nested, depth) => {
+      const sequence = (start, nested, depth, limit = source.length) => {
         if (depth > 12) throw new Error('Template nesting limit exceeded');
         const nodes = [];
         let cursor = start;
-        while (cursor < source.length) {
+        while (cursor < limit) {
           const open = source.indexOf('{', cursor);
-          if (open < 0) { nodes.push({literal:source.slice(cursor)}); cursor = source.length; break; }
+          if (open < 0 || open >= limit) {
+            nodes.push({literal:source.slice(cursor, limit)});
+            cursor = limit;
+            break;
+          }
           nodes.push({literal:source.slice(cursor, open)});
-          const value = brace(source, open), body = value.body.trim();
+          const value = brace(source, open, limit), body = value.body.trim();
           cursor = value.end;
           if (/^\/(?:each|if)$|^:else(?:\s+if\s+|$)/.test(body)) {
             if (!nested) throw new Error('Unexpected template closing branch');
             return {nodes,end:cursor,stop:body};
           }
-          if (body.startsWith('#each ')) {
+          if (body.startsWith(prefix)) {
+            const marker = `{/${body}}`;
+            const end = source.indexOf(marker, cursor);
+            const region = regions.regions[Number(body.slice(prefix.length))];
+            if (!region || end < 0 || end >= limit) throw new Error('Unclosed component');
+            // A syntax error inside a known boundary must not consume its siblings.
+            try {
+              const children = sequence(cursor, false, depth, end);
+              nodes.push({kind:'component',...region,children:children.nodes});
+            } catch (error) {
+              if (failureCategory(error) === 'limit') throw error;
+              nodes.push({kind:'component',...region,error});
+            }
+            cursor = end + marker.length;
+          } else if (body.startsWith('#each ')) {
             const header = body.match(/^#each\s+([\s\S]+)\s+as\s+([A-Za-z_$][\w$]*)(?:\s*,\s*([A-Za-z_$][\w$]*))?$/);
-            if (!header || blocked.has(header[2]) || blocked.has(header[3])) throw new Error('Unsupported loop declaration');
-            const children = sequence(cursor, true, depth + 1);
+            const children = sequence(cursor, true, depth + 1, limit);
             if (children.stop !== '/each') throw new Error('Unclosed each loop');
-            nodes.push({kind:'each',expression:header[1],variable:header[2],index:header[3],children:children.nodes}); cursor = children.end;
+            nodes.push({kind:'each',header,children:children.nodes,start:open,end:children.end});
+            cursor = children.end;
           } else if (body.startsWith('#if ')) {
             const branches = [];
             let condition = body.slice(4), children;
             do {
-              children = sequence(cursor, true, depth + 1);
+              children = sequence(cursor, true, depth + 1, limit);
               branches.push({condition,children:children.nodes}); cursor = children.end;
               condition = children.stop?.startsWith(':else if ') ? children.stop.slice(9) : children.stop === ':else' ? null : undefined;
             } while (condition !== undefined);
             if (children.stop !== '/if') throw new Error('Unclosed conditional');
-            nodes.push({kind:'if',branches});
+            nodes.push({kind:'if',branches,start:open,end:cursor});
           } else if (!strict && body.startsWith('@body ')) {
             const state = body.match(/^@body\s+const\s+\[\s*([A-Za-z_$][\w$]*)\s*,\s*[A-Za-z_$][\w$]*\s*\]\s*=\s*DIL\.useState\(([\s\S]+)\)\s*;?$/);
             const binding = state || body.match(/^@body\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*([\s\S]+?)\s*;?$/);
-            if (!binding || blocked.has(binding[1])) throw new Error('Unsupported template declaration');
-            nodes.push({kind:'binding',name:binding[1],expression:binding[2]});
+            nodes.push({kind:'binding',binding,raw:source.slice(open, cursor)});
           } else {
-            const attribute = body.match(/^#(attribute|border)\s+([\s\S]*)$/);
+            const attribute = body.match(/^#(attribute|border|chart)\s+([\s\S]*)$/);
             nodes.push({kind:'value',expression:attribute ? attribute[2] : value.body,attribute:attribute?.[1],raw:source.slice(open, value.end)});
           }
         }
         if (nested) throw new Error('Unclosed template block');
         return {nodes,end:cursor};
       };
-      const render = (nodes, environment) => {
+      const fallback = (node, error) => {
+        const category = failureCategory(error);
+        if (category === 'limit') throw error;
+        const scope = node.tag === 'svg' ? 'diagram' : node.kind;
+        const issue = {scope,category,...(node.tag ? {component:componentTags.has(node.tag) || node.tag === 'svg' ? node.tag : 'unknown'} : {})};
+        if (issues.length < 30) issues.push(issue);
+        if (node.tag === 'svg') return node.raw;
+        // Remove internal boundaries before preserving the fragment as inert source.
+        const raw = (node.raw ?? rawSpan(node.start, node.end)).replace(new RegExp(`\\{/?${prefix}\\d+\\}`, 'g'), '');
+        const encoded = escape(literals.restore(raw)).replace(/[()\r\n\t]/g, (char) => `&#${char.charCodeAt(0)};`);
+        return `\n\n<rich-fallback source="${encoded}"/>\n\n`;
+      };
+      const render = (nodes, environment, localRecovery = recover, owner = null) => {
         let output = '';
         for (const node of nodes) {
-          let fragment = node.literal;
-          if (node.kind === 'binding') {
-            environment[node.name] = expression(node.expression, environment, budget);
-            continue;
+          let fragment, recovered = false;
+          try {
+            fragment = renderNode(node, environment, localRecovery, owner);
+          } catch (error) {
+            if (!localRecovery || (node.raw === undefined && node.start === undefined) || (node.kind === 'value' && node.attribute)) throw error;
+            fragment = fallback(node, error);
+            recovered = true;
           }
-          if (node.kind === 'each') {
-            const values = expression(node.expression, environment, budget);
-            if (!Array.isArray(values)) throw new Error('Loops require arrays');
-            fragment = '';
-            for (let index = 0; index < values.length; index++) {
-              if (++budget.iterations > 1024) throw new Error('Template expansion limit exceeded');
-              const local = Object.assign(Object.create(null), environment, {[node.variable]:values[index]});
-              if (node.index) local[node.index] = index;
-              fragment += render(node.children, local);
-            }
-          } else if (node.kind === 'if') {
-            fragment = '';
-            for (const branch of node.branches) if (branch.condition === null || expression(branch.condition, environment, budget)) { fragment = render(branch.children, environment); break; }
-          } else if (node.kind === 'value') {
-            const identifiers = node.expression.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '').match(/[A-Za-z_$][\w$]*/g) || [];
-            const usesLocal = Object.keys(environment).some((key) => identifiers.includes(key));
-            if (!strict && !node.attribute && !usesLocal) fragment = node.raw;
-            else {
-              const value = expression(node.expression, environment, budget);
-              if (node.attribute === 'border' && value && typeof value === 'object' && !Array.isArray(value)) {
-                fragment = escape(JSON.stringify({size:value.size,color:value.color}));
-              } else {
-                if (!['string','number','boolean'].includes(typeof value) || (typeof value === 'number' && !Number.isFinite(value))) throw new Error('Template output requires a scalar');
-                fragment = escape(value);
-              }
-            }
-          }
-          budget.size += fragment.length;
+          // Child output was already counted when its component succeeded.
+          if (fragment === null) continue;
+          if (node.kind !== 'component' || recovered) budget.size += fragment.length;
           if (budget.size > 2000000) throw new Error('Template output limit exceeded');
           output += fragment;
         }
         return output;
       };
-      return {source:literals.restore(render(sequence(0, false, 0).nodes, Object.create(null))),unsupported:false};
-    } catch (error) { return {source:original,unsupported:true,reason:error.message}; }
+      const renderNode = (node, environment, localRecovery, owner) => {
+        if (node.error) throw node.error;
+        if (node.kind === 'component') return render(node.children, environment, localRecovery && node.tag !== 'svg', node.tag);
+        if (node.kind === 'binding') {
+          const [, name, initializer] = node.binding || [];
+          if (!name || blocked.has(name)) throw new Error('Unsupported template declaration');
+          environment[name] = expression(initializer, environment, budget);
+          return null;
+        }
+        if (node.kind === 'each') {
+          const [, list, variable, indexName] = node.header || [];
+          if (!variable || blocked.has(variable) || blocked.has(indexName)) throw new Error('Unsupported loop declaration');
+          const values = expression(list, environment, budget);
+          if (!Array.isArray(values)) throw new Error('Loops require arrays');
+          let output = '';
+          for (let index = 0; index < values.length; index++) {
+            if (++budget.iterations > 1024) throw new Error('Template expansion limit exceeded');
+            const local = Object.assign(Object.create(null), environment, {[variable]:values[index]});
+            if (indexName) local[indexName] = index;
+            output += render(node.children, local, localRecovery, owner);
+          }
+          return output;
+        }
+        if (node.kind === 'if') {
+          for (const branch of node.branches) {
+            if (branch.condition === null || expression(branch.condition, environment, budget)) return render(branch.children, environment, localRecovery, owner);
+          }
+          return '';
+        }
+        if (node.kind !== 'value') return node.literal;
+        const identifiers = node.expression.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '').match(/[A-Za-z_$][\w$]*/g) || [];
+        const usesLocal = Object.keys(environment).some((key) => identifiers.includes(key));
+        if (!strict && !node.attribute && !usesLocal) return node.raw;
+        const value = expression(node.expression, environment, budget);
+        if (node.attribute === 'border' && value && typeof value === 'object' && !Array.isArray(value)) {
+          return escape(JSON.stringify({size:value.size,color:value.color}));
+        }
+        if (node.attribute === 'chart' && owner === 'chart') {
+          if (!chartTable(value)) throw new Error('Invalid chart data');
+          return escape(JSON.stringify(value));
+        }
+        if (!['string','number','boolean'].includes(typeof value) || (typeof value === 'number' && !Number.isFinite(value))) throw new Error('Template output requires a scalar');
+        return escape(value);
+      };
+      const expanded = render(sequence(0, false, 0).nodes, Object.create(null));
+      return {source:literals.restore(expanded),unsupported:issues.length > 0,issues};
+    } catch (error) {
+      return {source:original,unsupported:true,reason:error.message,issues:[{scope:'document',category:failureCategory(error)}]};
+    }
+  }
+
+  // Project declarative chart series and rows into a bounded, format-independent table.
+  function chartTable(value) {
+    if (!value || typeof value.xKey !== 'string' || !Array.isArray(value.series) || !Array.isArray(value.data)) return null;
+    if (!value.xKey || !value.series.length || value.series.length > 32 || !value.data.length || value.data.length > 256) return null;
+    const columns = [{key:value.xKey,label:value.xKey,suffix:''}];
+    for (const series of value.series) {
+      if (!series || typeof series.dataKey !== 'string' || !series.dataKey) return null;
+      columns.push({
+        key:series.dataKey,
+        label:typeof series.label === 'string' && series.label ? series.label : series.dataKey,
+        suffix:typeof series.valueSuffix === 'string' ? series.valueSuffix : '',
+      });
+    }
+    const rows = [];
+    for (const row of value.data) {
+      if (!row || typeof row !== 'object' || Array.isArray(row) || !own(row, value.xKey)) return null;
+      const cells = [];
+      for (const {key,suffix} of columns) {
+        const cell = own(row, key) ? row[key] : null;
+        if (cell == null) cells.push('');
+        else if (typeof cell === 'string' || typeof cell === 'boolean' || Number.isFinite(cell)) cells.push(String(cell) + suffix);
+        else return null;
+      }
+      rows.push(cells);
+    }
+    return {headers:columns.map((column) => column.label),rows};
+  }
+
+  // Preserve an unsupported fragment as inert text without exposing it to Markdown parsing.
+  function renderFallback(source, target) {
+    const notice = 'Rich content could not be resolved. Original source is preserved:';
+    if (target === 'html') return `<div class="rich-fallback"><p>${notice}</p><pre><code>${escape(source)}</code></pre></div>`;
+    const longest = [...source.matchAll(/`+/g)].reduce((max, match) => Math.max(max, match[0].length), 2);
+    const fence = '`'.repeat(longest + 1);
+    return `\n\n${notice}\n\n${fence}text\n${source}\n${fence}\n\n`;
   }
 
   // Parse only the supported component vocabulary; unknown HTML remains literal text.
   function componentTree(source) {
     const root = {tag:'root',children:[]}, stack = [root];
-    const tags = new Set(['writingblock','card','row','col','box','grid','grid-item','table','table-row','table-cell','text','title','caption','badge','divider','spacer','checkbox','button','list','list-item','bold','italic','icon','favicon','link']);
     let cursor = 0;
     for (const match of markupTags(source)) {
-      if (!tags.has(match.tag)) continue;
+      if (!componentTags.has(match.tag)) continue;
       const parent = stack.at(-1);
       const tag = match.tag;
       // Keep ordinary HTML table column elements outside component containers.
@@ -506,8 +711,8 @@
       } else {
         const attrs = Object.create(null);
         for (const attr of attributeTokens(match)) if (attr.kind !== 'expression') attrs[attr.name] = decodeEntities(attr.value);
-        const node = {tag,attrs,children:[]}; parent.children.push(node);
-        if (!match.selfClosing && !['divider','spacer','icon','favicon'].includes(tag)) stack.push(node);
+        const node = {tag,attrs,raw:match.raw,children:[]}; parent.children.push(node);
+        if (!match.selfClosing && !voidComponents.has(tag)) stack.push(node);
       }
       cursor = match.end;
     }
@@ -639,7 +844,22 @@
       const attrs = node.attrs || {}, tag = node.tag;
       const children = (childInline = false) => node.children.map((child) => render(child, childInline, target, !['root','writingblock'].includes(tag))).join('');
       if (tag === 'root') return children();
-      if (target === 'md' && options.htmlAllowed && ['card','row','box','grid','table','writingblock'].includes(tag)) return `\n\n${render(node, inline, 'html')}\n\n`;
+      if (tag === 'rich-fallback') return renderFallback(attrs.source || '', target);
+      if (target === 'md' && options.htmlAllowed && ['card','row','box','grid','table','writingblock','chart'].includes(tag)) return `\n\n${render(node, inline, 'html')}\n\n`;
+      if (tag === 'chart') {
+        // Export the chart's data rather than approximating its interactive presentation.
+        let table;
+        try { table = chartTable(JSON.parse(attrs.content)); } catch (_) { /* Preserve invalid content as source. */ }
+        if (!table) return renderFallback(literals.restore(node.raw), target);
+        if (target === 'md') {
+          const cell = (text) => escape(text).replace(/[|\\`*_~\[\]!]/g, (char) => `&#${char.charCodeAt(0)};`).replace(/\s*\n\s*/g, ' ');
+          const row = (cells) => `| ${cells.map(cell).join(' | ')} |`;
+          return `\n\n**Chart data**\n\n${[row(table.headers), row(table.headers.map(() => '---')), ...table.rows.map(row)].join('\n')}\n\n`;
+        }
+        const cells = (values, tag) => values.map((text) => `<${tag}${tag === 'th' ? ' scope="col"' : ''}>${escape(text)}</${tag}>`).join('');
+        const rows = table.rows.map((row) => `<tr>${cells(row, 'td')}</tr>`).join('');
+        return `<div class="table-wrap"><table class="rich-chart"><caption>Chart data</caption><thead><tr>${cells(table.headers, 'th')}</tr></thead><tbody>${rows}</tbody></table></div>`;
+      }
       if (tag === 'writingblock') {
         const documentNodes = node.children.map((child, index) => index === 0 && child.text !== undefined ? {...child,text:literals.restore(child.text).trimStart().replace(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/, (_match, yaml) => `\n\n\`\`\`yaml\n${yaml}\n\`\`\`\n\n`)} : child);
         const label = attrs.subject || attrs.title || 'Writing';

@@ -4,6 +4,7 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-03
 // Revision History:
+//   2026-12-03 - Keep successfully rendered blocks when rich content partially fails.
 //   2026-12-03 - Render safe Markdown links in otherwise literal user messages.
 //   2026-12-03 - Resolve paired source links without guessing missing bindings.
 //   2026-12-03 - Prefer readable citation titles with safe fallbacks.
@@ -112,8 +113,9 @@
     out = out.replace(/(^|[\s(])(https?:\/\/[^\s<>()\]]+)(?=$|[\s)\]])/gm, (match, prefix, url) =>
       isArchiveSafeUrl(url) ? match : prefix
     );
-    // Clean the common residue produced by a removed citation/widget link.
-    return out.replace(/\(\s*\)/g, "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n");
+    // Clean citation residue without rewriting fenced source or inline code.
+    const literals = CGXRich.protect(out);
+    return literals.restore(literals.source.replace(/\(\s*\)/g, "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n"));
   }
 
   // Read the small, declarative row components used for diagram legends.
@@ -561,10 +563,10 @@
 
   // Expand complete document templates before extracting their diagram assets.
   function expandRichSource(input) {
-    const result = CGXRich.expand(String(input || ''));
-    if (result.unsupported && /\{#(?:each|if)\b/.test(replaceSvgDiagrams(result.source, () => ''))) {
+    const result = CGXRich.expand(String(input || ''), false, true);
+    if (result.issues?.some((issue) => issue.scope === 'document')) {
       const runs = [...result.source.matchAll(/`+/g)].map((match) => match[0].length);
-      const fence = '`'.repeat(Math.max(3, ...runs) + 1);
+      const fence = '`'.repeat(runs.reduce((longest, length) => Math.max(longest, length), 2) + 1);
       return {...result,source:`Rich content could not be resolved. Original source is preserved:\n\n${fence}text\n${result.source}\n${fence}\n`};
     }
     return result;
@@ -758,7 +760,7 @@
     }
 
     md = CGXRich.renderComponents(md, 'md', {htmlAllowed:!!metadata?.mdHtml});
-    md = sanitizeMarkdownLinks(clean(md)).replace(/ {2,}\(\[/g, " ([").replace(/\n{3,}/g, "\n\n").replace(/^\n+|\n+$/g, '');
+    md = sanitizeMarkdownLinks(clean(md)).replace(/^\n+|\n+$/g, '');
     let html = CGXRich.renderComponents(sanitizeMarkdownLinks(clean(src)).replace(/ {2,}(CGXT\d+Z)/g, " $1").replace(/^\n+|\n+$/g, ''), "html");
     for (const [t, h] of tokens) html = html.split(`<p>${t}</p>`).join(h).split(t).join(h);
     html = html.replace(/<table>[\s\S]*?<\/table>/g, (table) => `<div class="table-wrap">${table}</div>`);

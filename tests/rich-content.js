@@ -4,6 +4,7 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-03
 // Revision History:
+//   2026-12-03 - Replay mixed rich documents with charts and isolated failures.
 //   2026-12-03 - Cover safe local rendering of site favicon components.
 //   2026-12-03 - Cover network icons and bounded unknown-icon fallbacks.
 //   2026-12-03 - Cover styled components inside Markdown tables.
@@ -28,7 +29,7 @@
   try {
     const sourceCode = await (await fetch('../src/content.js')).text();
     const instrumented = sourceCode.replace('const api = globalThis.browser ?? globalThis.chrome;', 'const api = testApi;')
-      .replace(/\}\)\(\);\s*$/, 'globalThis.richTest = {prepareSourceDiagrams,exportConversation};})();');
+      .replace(/\}\)\(\);\s*$/, 'globalThis.richTest = {prepareSourceDiagrams,exportConversation,diagnosticSnapshot};})();');
     new Function('testApi', instrumented)({runtime:{onMessage:{addListener(){}}}});
     const expr = (body) => CGXRich.expand(`<svg><text>{${body}}</text></svg>`, true);
     assert(expr('true ? "one" : missing.field').source.includes('one'), 'Ternaries evaluate only their selected branch');
@@ -58,7 +59,13 @@
     const checklistSource = '{@body const criteria=["First","Second"]}{@body const [checks,setChecks]=DIL.useState(criteria.map(()=>false))}<card><caption>{checks.filter(Boolean).length} of {criteria.length} passed</caption>{#each criteria as item,i}<checkbox checked={checks[i]} onChange={v=>setChecks(v)}>{item}</checkbox>{/each}<button onClick={()=>run()}>Copy</button></card>';
     const checklistResult = render(checklistSource), checklistDoc = parse(checklistResult.html);
     assert(checklistDoc.body.textContent.includes('0 of 2 passed') && checklistDoc.body.textContent.includes('☐ First') && checklistResult.md.includes('- [ ] Second') && !checklistResult.html.includes('onChange') && !checklistDoc.body.textContent.includes('Copy'), 'Interactive checklists export their initial state without executing handlers');
-    assert(CGX.expandRichSource('{#each getItems() as item}<text>{item}</text>{/each}').source.includes('Original source is preserved'), 'Unsupported outer templates retain their original source explicitly');
+    const failedLoop = '{#each getItems() as item}<text>{item}</text>{/each}';
+    const isolated = render(`## Before\n\n${failedLoop}\n\n## After`);
+    const isolatedDoc = parse(isolated.html);
+    assert(isolatedDoc.querySelector('.rich-fallback code')?.textContent === failedLoop && isolatedDoc.querySelectorAll('h2').length === 2 && isolated.md.includes(failedLoop), 'Unsupported outer templates preserve only their own source and keep nearby prose');
+    const invalidBody = '<box gap={2}>{/if}<text>Broken box</text></box>';
+    const syntaxDoc = parse(render(`${invalidBody}\n\n## Still rendered\n\n<card><text>Unrelated card</text></card>`).html);
+    assert(syntaxDoc.querySelector('.rich-fallback code')?.textContent === invalidBody && syntaxDoc.querySelector('h2')?.textContent === 'Still rendered' && syntaxDoc.querySelector('section')?.textContent === 'Unrelated card', 'A syntax error inside a balanced component preserves only that component as source');
     const boundSource = '<card>{#each ["One","Two"] as item}<text>{item}</text>{/each}<Link url={turn123view0.url.uri}>Original announcement</Link><Link url={turn999view0.url.uri}>Missing source</Link></card>\n\n[Reference]({turn123view0.url.uri}) and [Missing reference]({turn999view0.url.uri})';
     const boundConversation = makeConversation(boundSource);
     boundConversation.mapping.answer.message.metadata = {modelDataBindings:{turn123view0:{url:{uri:'https://example.com/announcement'}}}};
@@ -120,6 +127,28 @@
     assert(mixedDoc.querySelector('div[style*="border:1px solid #123456"]').textContent === 'Ready↓', 'Structured border color and the arrow render in the status box');
     assert([...mixedDoc.querySelectorAll('h2')].some((heading) => heading.textContent === 'Overview') && mixedDoc.querySelector('p code').textContent === 'inline code' && mixedDoc.querySelector('pre code').textContent.includes('d={`M${x} 10 V60`}'), 'Mixed replies preserve Markdown headings, prose, and literal code');
     assert(CGXRich.expand('<svg><path d={`M${getValue()} 10`}/></svg>', true).unsupported, 'Template interpolation rejects function calls');
+
+    // Replay the interaction between structured data, nested loops, and recoverable failures.
+    const chart = '<Chart content={{xKey:"phase",series:[{dataKey:"count",label:"Count",valueSuffix:"/10"}],data:[{phase:"Start | *draft*",count:4},{phase:"Finish",count:8}]}}/>';
+    const failedWidget = '<FuturePanel config={fixturePrivateValue()}><text>Keep as source</text></FuturePanel>';
+    const failedDiagram = '<svg viewBox="0 0 100 40"><rect width={fixturePrivateValue()} height="10"/></svg>';
+    const goodDiagram = '<svg viewBox="0 0 100 40"><text x={Math.min(80, Math.max(3, 20))} y="20">{(3.25).toFixed(2)}</text></svg>';
+    const revisionSource = [
+      '## Comparison', chart,
+      `{@body const labels=["Before","After"]}<card>{#each labels as label}<text>{label}</text>{/each}\n${failedWidget}\n${failedDiagram}\n${goodDiagram}\n<Chart content={{xKey:"invalid"}}/><caption>Still here</caption></card>`,
+      '## Next section',
+    ].join('\n\n');
+    const revision = makeConversation(revisionSource);
+    const revisionCounts = await richTest.prepareSourceDiagrams(revision);
+    const revisionExport = await richTest.exportConversation('revision', {md:true,html:true,images:true,mdHtml:true}, '', {}, revision);
+    const revisionDoc = parse(revisionExport.files.find((file) => file.name.endsWith('.html')).content);
+    const chartRows = [...revisionDoc.querySelectorAll('.rich-chart tbody tr')].map((row) => row.textContent);
+    assert(chartRows.join(',') === 'Start | *draft*4/10,Finish8/10' && parse(marked.parse(render(chart).md)).querySelector('td')?.textContent === 'Start | *draft*', 'Structured chart data preserves series, rows, suffixes, and literal labels in HTML and Markdown');
+    assert([...revisionDoc.querySelectorAll('.rich-fallback code')].some((block) => block.textContent === failedWidget) && revisionDoc.body.textContent.includes('Still here') && revisionDoc.querySelectorAll('h2').length === 2, 'A failing component and malformed chart leave sibling content and headings intact');
+    assert(revisionCounts.requested === 2 && revisionCounts.resolved === 1 && revisionDoc.querySelectorAll('figure.diagram').length === 1 && revisionDoc.querySelectorAll('.diagram-unavailable').length === 1, 'A failing SVG does not block an adjacent diagram from being rasterized and packaged');
+    const reported = richTest.diagnosticSnapshot().rich_issues;
+    assert(reported.some((issue) => issue.scope === 'component' && issue.component === 'unknown') && reported.some((issue) => issue.scope === 'diagram' && issue.category === 'expression') && reported.some((issue) => issue.component === 'chart' && issue.category === 'structured-data') && !/fixturePrivateValue|FuturePanel|Keep as source/.test(JSON.stringify(reported)), 'Diagnostics retain only failure categories and known component names');
+    assert(['Math.min()', 'Math.max(1,"2")', '(1).toFixed(21)', '"1".toFixed(1)'].every((value) => expr(value).unsupported), 'Numeric and formatting helpers reject invalid arity, coercion, and unbounded precision');
 
     // Cover the component layouts and data bindings used in mixed prose replies.
     const layout = '<box border radius="lg" padding={3}><grid columns="3" gap={2}><grid-item><box align="center"><icon name="server"/><text>Source</text></box></grid-item><grid-item><icon name="arrow-right-left"/><text>Transfer</text></grid-item><grid-item><icon name="cloud"/><text>Destination</text></grid-item></grid></box>';
