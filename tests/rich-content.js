@@ -2,8 +2,10 @@
 // Description   : Verify general rich templates, document components, and writing blocks.
 // Context       : ChatGPT Markdown Export browser regression suite.
 // Author        : Greg Tate & coding agent
-// Last Modified : 2026-12-02
+// Last Modified : 2026-12-03
 // Revision History:
+//   2026-12-03 - Cover numeric rounding in nested diagram templates.
+//   2026-12-03 - Cover bounded array repetition and scorecard rendering.
 //   2026-12-02 - Cover component layout, native tables, and state snapshots.
 //   2026-12-02 - Cover interpolated geometry and box borders in a mixed reply.
 //   2026-12-02 - Initial shared-parser checks and optional supplied-document checks.
@@ -29,9 +31,19 @@
     assert(expr('true || missing.field').source.includes('true'), 'Logical OR short circuits unavailable variables');
     assert(expr('null ?? ("1" == 1 ? "ok" : "bad")').source.includes('ok'), 'Nullish fallback and primitive equality follow template expression semantics');
     assert(expr('!false && 2 + 3 * 4 === 14 ? "ok" : "bad"').source.includes('ok'), 'Boolean, comparison, and arithmetic precedence are shared');
+    const geometry = CGXRich.expand('{#each [0,1,2,3] as i}<text y={173+Math.floor(i/2)*91}>{i}</text>{/each}', true);
+    assert(!geometry.unsupported && geometry.source.includes('y="173"') && geometry.source.includes('y="264"'), 'Nested numeric rounding positions diagram rows');
+    assert(['Math.floor("2")','Math.random()','Math.floor(1,2)'].every((value) => expr(value).unsupported), 'Rounding rejects coercion, unrelated functions, and extra arguments');
     const branching = CGXRich.expand('{#each [{v:0},{v:1},{v:2}] as item}{#if item.v === 0}A{:else if item.v === 1}B{:else}C{/if}{/each}');
     assert(!branching.unsupported && branching.source === 'ABC', 'Each, if, else-if, and else blocks compose through one template tree');
-    assert(CGXRich.expand('{#each Array.from({length:3}) as item}{item}{/each}').unsupported, 'Unsupported function calls are reported instead of summarized');
+    const repeated = CGXRich.expand('{#each Array.from({length:3}) as item,i}<text>{i}</text>{/each}');
+    assert(!repeated.unsupported && repeated.source === '<text>0</text><text>1</text><text>2</text>', 'Bounded Array.from length objects support indexed repetitions');
+    assert(['Array.from({length:257})','Array.from({length:-1})','Array.from({length:3}, fn)','getItems()'].every((call) => CGXRich.expand(`{#each ${call} as item}{item}{/each}`).unsupported), 'Other calls and unsafe array lengths remain unsupported');
+    const scorecard = parse(render('<card><row><box flex={1}><box height={8} background="surface-tertiary"><box width="80%" background="#16a34a"/></box></box><text>8/10</text></row><row>Overall<spacer/><text>5.8/10</text></row></card>').html);
+    assert(scorecard.querySelector('[style*="background:#f3f4f6"][style*="height:8px"]') && scorecard.querySelector('[style*="width:80%"]') && scorecard.querySelector('[style="flex:1"]') && scorecard.body.textContent.includes('5.8/10'), 'Scorecards retain tracks, colored widths, scores, and spacing');
+    const checklistSource = '{@body const criteria=["First","Second"]}{@body const [checks,setChecks]=DIL.useState(criteria.map(()=>false))}<card><caption>{checks.filter(Boolean).length} of {criteria.length} passed</caption>{#each criteria as item,i}<checkbox checked={checks[i]} onChange={v=>setChecks(v)}>{item}</checkbox>{/each}<button onClick={()=>run()}>Copy</button></card>';
+    const checklistResult = render(checklistSource), checklistDoc = parse(checklistResult.html);
+    assert(checklistDoc.body.textContent.includes('0 of 2 passed') && checklistDoc.body.textContent.includes('☐ First') && checklistResult.md.includes('- [ ] Second') && !checklistResult.html.includes('onChange') && !checklistDoc.body.textContent.includes('Copy'), 'Interactive checklists export their initial state without executing handlers');
     assert(CGX.expandRichSource('{#each getItems() as item}<text>{item}</text>{/each}').source.includes('Original source is preserved'), 'Unsupported outer templates retain their original source explicitly');
     const literal = '```text\n<card>{#each [{x:1}] as n}{n.x}{/each}</card>\n```\n\nUse `{state.connected}` literally.';
     assert(CGXRich.expand(literal).source === literal && !CGXRich.expand(literal).unsupported, 'Code fences and inline code stay literal during template evaluation');

@@ -2,8 +2,10 @@
 // Description   : Parse bounded rich templates and render safe document components.
 // Context       : ChatGPT Markdown Export; shared document and SVG source pipeline.
 // Author        : Greg Tate & coding agent
-// Last Modified : 2026-12-02
+// Last Modified : 2026-12-03
 // Revision History:
+//   2026-12-03 - Evaluate bounded numeric rounding in diagram templates.
+//   2026-12-03 - Support bounded Array.from repetition and scorecard components.
 //   2026-12-02 - Export grids, tables, icons, and static views of state controls.
 //   2026-12-02 - Resolve SVG template strings and structured box borders.
 //   2026-12-02 - Initial shared expression, template, and component parsers.
@@ -141,6 +143,13 @@
 
   // Parse expressions into data nodes; evaluate only selected logical and conditional branches.
   function expression(source, environment, budget) {
+    // Initialize a static boolean checklist without executing its callback.
+    const checklist = source.trim().match(/^([A-Za-z_$][\w$]*)\.map\(\s*\(\s*\)\s*=>\s*false\s*\)$/);
+    if (checklist) {
+      const values = own(environment, checklist[1]) && environment[checklist[1]];
+      if (!Array.isArray(values) || values.length > 256) throw new Error('Unsupported checklist initializer');
+      return values.map(() => false);
+    }
     const lexer = /\s+|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|[A-Za-z_$][\w$]*|===|!==|==|!=|<=|>=|&&|\|\||\?\?|[()[\]{},.:?+\-*/%!<>]/gy;
     const tokens = [];
     let position = 0, cursor = 0;
@@ -181,11 +190,29 @@
           cursor++;
         }
         expect('}'); node = {kind:'object',fields};
+      } else if (token === 'Math' && tokens[cursor] === '.' && ['floor','ceil','round','trunc'].includes(tokens[cursor + 1]) && tokens[cursor + 2] === '(') {
+        // Accept only fixed numeric rounding operations with one argument.
+        const method = tokens[cursor + 1];
+        cursor += 3;
+        const argument = conditional(depth + 1);
+        expect(')');
+        node = {kind:'round',method,argument};
+      } else if (token === 'Array' && tokens[cursor] === '.' && tokens[cursor + 1] === 'from' && tokens[cursor + 2] === '(') {
+        // Recognize only Array.from with a single length object, never arbitrary calls.
+        cursor += 3;
+        const argument = conditional(depth + 1);
+        expect(')');
+        node = {kind:'arrayFrom',argument};
       } else if (token && /^['"]/.test(token)) node = {kind:'literal',value:stringValue(token)};
       else if (token?.startsWith('`')) node = {kind:'template',value:token.slice(1, -1)};
       else if (token && /^(?:\d|\.\d)/.test(token)) node = {kind:'literal',value:Number(token)};
       else if (['true','false','null'].includes(token)) node = {kind:'literal',value:token === 'null' ? null : token === 'true'};
-      else if (token && /^[A-Za-z_$][\w$]*$/.test(token) && !blocked.has(token)) node = {kind:'variable',name:token};
+      else if (token && /^[A-Za-z_$][\w$]*$/.test(token) && !blocked.has(token)) {
+        // Count checked items using only the fixed filter(Boolean).length idiom.
+        if (tokens.slice(cursor, cursor + 7).join(' ') === '. filter ( Boolean ) . length') {
+          cursor += 7; node = {kind:'checkedCount',name:token};
+        } else node = {kind:'variable',name:token};
+      }
       else throw new Error('Unsupported expression value');
       while (tokens[cursor] === '.' || tokens[cursor] === '[') {
         const access = tokens[cursor++];
@@ -239,8 +266,26 @@
         return output + node.value.slice(end);
       }
       if (node.kind === 'variable') { if (!own(environment, node.name)) throw new Error('Unknown template variable'); return environment[node.name]; }
+      if (node.kind === 'checkedCount') {
+        // Count truthy values in an already evaluated, bounded array.
+        const values = own(environment, node.name) && environment[node.name];
+        if (!Array.isArray(values) || values.length > 256) throw new Error('Unsupported checklist count');
+        return values.filter(Boolean).length;
+      }
       if (node.kind === 'array') return node.children.map(read);
+      if (node.kind === 'round') {
+        // Reject coercion and non-finite results from numeric rounding.
+        const value = read(node.argument);
+        if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('Rounding requires a finite number');
+        return Math[node.method](value);
+      }
       if (node.kind === 'object') return Object.assign(Object.create(null), Object.fromEntries(node.fields.map(([key, value]) => [key, read(value)])));
+      if (node.kind === 'arrayFrom') {
+        // Limit generated arrays before allocating them or entering a template loop.
+        const argument = read(node.argument);
+        if (!argument || typeof argument !== 'object' || Array.isArray(argument) || Object.keys(argument).length !== 1 || !own(argument, 'length') || !Number.isInteger(argument.length) || argument.length < 0 || argument.length > 256) throw new Error('Unsupported Array.from length');
+        return Array.from({length:argument.length});
+      }
       if (node.kind === 'property') {
         const value = read(node.object), key = read(node.key);
         if (blocked.has(String(key)) || value === null || typeof value !== 'object' || !own(value, key)) throw new Error('Unsupported property access');
@@ -328,6 +373,12 @@
       for (const tag of markupTags(source)) {
         let markup = '', cursor = 0;
         for (const attr of attributeTokens(tag)) {
+          if (/^on[a-z]/i.test(attr.name)) {
+            // Omit interactive handlers from static exports without evaluating them.
+            markup += tag.raw.slice(cursor, attr.start);
+            cursor = attr.end;
+            continue;
+          }
           if (tag.tag === 'cite' && ['refs','ref'].includes(attr.name)) continue;
           if (!['expression','literal'].includes(attr.kind)) continue;
           const type = tag.tag === 'box' && attr.name === 'border' ? '#border' : '#attribute';
@@ -431,7 +482,7 @@
   // Parse only the supported component vocabulary; unknown HTML remains literal text.
   function componentTree(source) {
     const root = {tag:'root',children:[]}, stack = [root];
-    const tags = new Set(['writingblock','card','row','box','grid','grid-item','table','table-row','table-cell','text','title','caption','divider','list','list-item','bold','italic','icon','link']);
+    const tags = new Set(['writingblock','card','row','box','grid','grid-item','table','table-row','table-cell','text','title','caption','divider','spacer','checkbox','button','list','list-item','bold','italic','icon','link']);
     let cursor = 0;
     for (const match of markupTags(source)) {
       if (!tags.has(match.tag)) continue;
@@ -449,7 +500,7 @@
         const attrs = Object.create(null);
         for (const attr of attributeTokens(match)) if (attr.kind !== 'expression') attrs[attr.name] = decodeEntities(attr.value);
         const node = {tag,attrs,children:[]}; parent.children.push(node);
-        if (!match.selfClosing && !['divider','icon'].includes(tag)) stack.push(node);
+        if (!match.selfClosing && !['divider','spacer','icon'].includes(tag)) stack.push(node);
       }
       cursor = match.end;
     }
@@ -459,7 +510,7 @@
 
   // Convert component attributes to a fixed, typed set of presentation properties.
   function componentStyle(tag, attrs) {
-    const palette = {default:'#111827',primary:'#111827',secondary:'#6b7280',tertiary:'#f3f4f6','surface-secondary':'#fafafa',success:'#16a34a',danger:'#dc2626',caution:'#d97706',warning:'#d97706',info:'#2563eb',transparent:'transparent'};
+    const palette = {default:'#111827',primary:'#111827',secondary:'#6b7280',tertiary:'#f3f4f6','surface-secondary':'#fafafa','surface-tertiary':'#f3f4f6',success:'#16a34a',danger:'#dc2626',caution:'#d97706',warning:'#d97706',info:'#2563eb',transparent:'transparent'};
     const color = (value) => {
       if (typeof value !== 'string') return '';
       if (/^#[0-9a-f]{3,8}$/i.test(value)) return value;
@@ -486,7 +537,8 @@
     }
     if (tag === 'grid-item') styles.push('display:flex','flex-direction:column','justify-content:center','min-width:0');
     if (tag === 'box') {
-      set('background', color(attrs.background)); set('width', length(attrs.width || attrs.size)); set('height', length(attrs.height || attrs.size));
+      set('background', color(attrs.background)); set('width', length(attrs.width || attrs.size));
+      set('height', /^\d+(?:\.\d+)?$/.test(attrs.height || '') ? `${attrs.height}px` : length(attrs.height || attrs.size));
       set('padding', length(attrs.padding || attrs.p)); set('border-radius', {full:'9999px',sm:'4px',md:'8px',lg:'12px',xl:'16px'}[attrs.radius]);
       if (attrs.width || attrs.size) styles.push('flex-shrink:0');
       if (/^\d+(?:\.\d+)?$/.test(attrs.flex || '')) set('flex', attrs.flex);
@@ -582,6 +634,13 @@
         return target === 'md' ? glyph : `<span style="${componentStyle(tag, attrs)}">${escape(glyph)}</span>`;
       }
       if (tag === 'divider') return target === 'md' ? '\n\n---\n\n' : attrs.color === 'subtle' ? '<hr style="width:100%;margin:8px 0;border-color:#e5e7eb">' : '<hr>';
+      if (tag === 'spacer') return target === 'md' ? '' : '<span style="flex:1"></span>';
+      if (tag === 'checkbox') {
+        // Preserve the initial checklist state as non-interactive text.
+        const label = children(true).trim(), checked = attrs.checked === 'true';
+        return target === 'md' ? `\n- [${checked ? 'x' : ' '}] ${label}` : `<div>${checked ? '☑' : '☐'} ${label}</div>`;
+      }
+      if (tag === 'button') return '';
       if (target === 'md') {
         if (['grid','grid-item','box'].includes(tag)) {
           const blocks = node.children.map((child) => render(child, false, target, true).trim()).filter(Boolean);
