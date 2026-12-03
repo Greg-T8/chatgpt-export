@@ -4,17 +4,33 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-02
 // Revision History:
+//   2026-12-02 - Export grids, tables, icons, and static views of state controls.
+//   2026-12-02 - Resolve SVG template strings and structured box borders.
 //   2026-12-02 - Initial shared expression, template, and component parsers.
 // ---------------------------------------------------------------------------
 (() => {
   const blocked = new Set(['__proto__', 'prototype', 'constructor']);
   const own = (value, key) => Object.hasOwn(value, key);
   const escape = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
-  const codePattern = /(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\1[ \t]*(?=\n|$)|$)|(`+)[^\n]*?\2/g;
+  const codePattern = /(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\1[ \t]*(?=\n|$)|$)|(`+)[^\n]*?\2|<\/?[A-Za-z]/g;
+  const templatePattern = /`(?:\\[\s\S]|[^`\\])*`/y;
 
   // Share literal-code boundaries with diagram extraction so examples do not become assets.
   function codeRanges(source) {
-    return [...String(source).matchAll(codePattern)].map((match) => ({start:match.index,end:match.index + match[0].length}));
+    const ranges = [];
+    const pattern = new RegExp(codePattern);
+    for (let match; (match = pattern.exec(source));) {
+      if (match[1] || match[2]) {
+        ranges.push({start:match.index,end:pattern.lastIndex});
+        continue;
+      }
+      // Backticks inside markup attributes belong to the attribute expression.
+      try {
+        const tag = markupTag(source, match.index);
+        if (tag) pattern.lastIndex = tag.end;
+      } catch (_) { /* Incomplete markup can still contain literal Markdown code. */ }
+    }
+    return ranges;
   }
 
   // Protect literal code and document bodies from template evaluation.
@@ -24,8 +40,12 @@
     const values = [];
     const keep = (value) => `${prefix}${values.push(value) - 1}Z`;
     if (writing) source = source.replace(/<WritingBlock\b[^>]*>[\s\S]*?<\/WritingBlock\s*>|:::writing\{[^}]*\}[\s\S]*?\n:::/gi, keep);
-    source = source.replace(codePattern, keep);
-    return {source,restore:(text) => String(text).replace(new RegExp(`${prefix}(\\d+)Z`, 'g'), (_match, index) => values[Number(index)] ?? '')};
+    let protectedSource = '', cursor = 0;
+    for (const {start, end} of codeRanges(source)) {
+      protectedSource += source.slice(cursor, start) + keep(source.slice(start, end));
+      cursor = end;
+    }
+    return {source:protectedSource + source.slice(cursor),restore:(text) => String(text).replace(new RegExp(`${prefix}(\\d+)Z`, 'g'), (_match, index) => values[Number(index)] ?? '')};
   }
 
   // Match nested braces without treating braces inside strings as delimiters.
@@ -37,13 +57,37 @@
         if (char === '\\') index++;
         else if (char === quote) quote = null;
       } else if (char === '"' || char === "'") quote = char;
-      else if (char === '{') depth++;
+      else if (char === '`') {
+        templatePattern.lastIndex = index;
+        if (!templatePattern.test(source)) throw new Error('Unclosed template string');
+        index = templatePattern.lastIndex - 1;
+      } else if (char === '{') depth++;
       else if (char === '}' && --depth === 0) return {body:source.slice(start + 1, index),end:index + 1};
     }
     throw new Error('Unclosed template expression');
   }
 
-  // Tokenize markup without confusing quoted comparison signs or attribute expressions with tags.
+  // Read one tag without confusing quoted comparison signs or attribute expressions with tag boundaries.
+  function markupTag(source, start) {
+    const header = source.slice(start).match(/^<(\/?)([A-Za-z][\w:-]*)\b/);
+    if (!header) return null;
+    let quote = null, end = start + header[0].length;
+    for (; end < source.length; end++) {
+      const char = source[end];
+      if (quote) {
+        if (char === '\\') end++;
+        else if (char === quote) quote = null;
+      } else if (char === '"' || char === "'") quote = char;
+      else if (char === '{') end = brace(source, end).end - 1;
+      else if (char === '>') break;
+    }
+    if (end >= source.length) return null;
+    const raw = source.slice(start, end + 1);
+    const selfClosing = /\/\s*>$/.test(raw);
+    return {raw,start,end:end + 1,tag:header[2].toLowerCase(),closing:!!header[1],selfClosing,attrsStart:header[0].length,attrsEnd:selfClosing ? raw.lastIndexOf('/') : raw.length - 1};
+  }
+
+  // Tokenize markup outside template expressions.
   function* markupTags(source) {
     for (let index = 0; index < source.length; index++) {
       if (source[index] === '{') {
@@ -51,23 +95,10 @@
         continue;
       }
       if (source[index] !== '<') continue;
-      const header = source.slice(index).match(/^<(\/?)([A-Za-z][\w:-]*)\b/);
-      if (!header) continue;
-      let quote = null, end = index + header[0].length;
-      for (; end < source.length; end++) {
-        const char = source[end];
-        if (quote) {
-          if (char === '\\') end++;
-          else if (char === quote) quote = null;
-        } else if (char === '"' || char === "'") quote = char;
-        else if (char === '{') end = brace(source, end).end - 1;
-        else if (char === '>') break;
-      }
-      if (end >= source.length) continue;
-      const raw = source.slice(index, end + 1);
-      const selfClosing = /\/\s*>$/.test(raw);
-      yield {raw,start:index,end:end + 1,tag:header[2].toLowerCase(),closing:!!header[1],selfClosing,attrsStart:header[0].length,attrsEnd:selfClosing ? raw.lastIndexOf('/') : raw.length - 1};
-      index = end;
+      const tag = markupTag(source, index);
+      if (!tag) continue;
+      yield tag;
+      index = tag.end - 1;
     }
   }
 
@@ -114,10 +145,11 @@
     const tokens = [];
     let position = 0, cursor = 0;
     while (position < source.length) {
-      lexer.lastIndex = position;
-      const match = lexer.exec(source);
+      const pattern = source[position] === '`' ? templatePattern : lexer;
+      pattern.lastIndex = position;
+      const match = pattern.exec(source);
       if (!match || --budget.operations < 0) throw new Error('Unsupported or excessive template expression');
-      position = lexer.lastIndex;
+      position = pattern.lastIndex;
       if (!/^\s+$/.test(match[0])) tokens.push(match[0]);
     }
     const expect = (token) => { if (tokens[cursor++] !== token) throw new Error('Unexpected expression token'); };
@@ -150,6 +182,7 @@
         }
         expect('}'); node = {kind:'object',fields};
       } else if (token && /^['"]/.test(token)) node = {kind:'literal',value:stringValue(token)};
+      else if (token?.startsWith('`')) node = {kind:'template',value:token.slice(1, -1)};
       else if (token && /^(?:\d|\.\d)/.test(token)) node = {kind:'literal',value:Number(token)};
       else if (['true','false','null'].includes(token)) node = {kind:'literal',value:token === 'null' ? null : token === 'true'};
       else if (token && /^[A-Za-z_$][\w$]*$/.test(token) && !blocked.has(token)) node = {kind:'variable',name:token};
@@ -183,6 +216,28 @@
       if (depth > 64 || --budget.operations < 0) throw new Error('Expression evaluation limit exceeded');
       const read = (child) => evaluate(child, depth + 1);
       if (node.kind === 'literal') return node.value;
+      if (node.kind === 'template') {
+        // Interpolate scalar values through the same expression grammar as other attributes.
+        const escapes = {n:'\n',r:'\r',t:'\t',b:'\b',f:'\f',v:'\v','`':'`','\\':'\\','$':'$'};
+        const markers = /\\[\s\S]|\$\{/g;
+        let output = '', end = 0;
+        for (let marker; (marker = markers.exec(node.value));) {
+          output += node.value.slice(end, marker.index);
+          if (marker[0] === '${') {
+            const interpolation = brace(node.value, marker.index + 1);
+            const value = expression(interpolation.body, environment, budget);
+            if (!['string','number','boolean'].includes(typeof value) || (typeof value === 'number' && !Number.isFinite(value))) throw new Error('Template output requires a scalar');
+            output += String(value);
+            markers.lastIndex = interpolation.end;
+          } else {
+            const escaped = marker[0][1];
+            if (!own(escapes, escaped)) throw new Error('Unsupported template string escape');
+            output += escapes[escaped];
+          }
+          end = markers.lastIndex;
+        }
+        return output + node.value.slice(end);
+      }
       if (node.kind === 'variable') { if (!own(environment, node.name)) throw new Error('Unknown template variable'); return environment[node.name]; }
       if (node.kind === 'array') return node.children.map(read);
       if (node.kind === 'object') return Object.assign(Object.create(null), Object.fromEntries(node.fields.map(([key, value]) => [key, read(value)])));
@@ -224,6 +279,42 @@
     return evaluate(tree);
   }
 
+  // Expand a leading segmented control as one static copy of its box per option.
+  function staticStateBoxes(source) {
+    if (!/<segmented-control\b/i.test(source)) return source;
+    let option = 'CGXSTATEOPTION';
+    while (source.includes(option)) option += 'X';
+    const boxes = [], edits = [];
+    for (const tag of markupTags(source)) {
+      if (tag.tag === 'box') {
+        if (tag.selfClosing) continue;
+        if (!tag.closing) boxes.push({tag});
+        else {
+          const box = boxes.pop();
+          if (!box?.control) continue;
+          const {control, choices, state} = box;
+          edits.push(
+            {start:box.tag.start,end:box.tag.start,text:`{#each ${choices} as ${option}}`},
+            {start:control.start,end:control.end,text:`{@body const ${state} = ${option}.value}`},
+            {start:tag.end,end:tag.end,text:'{/each}'}
+          );
+        }
+      } else if (tag.tag === 'segmented-control' && tag.selfClosing) {
+        const box = boxes.at(-1);
+        if (!box || source.slice(box.tag.end, tag.start).trim()) continue;
+        const bindings = new Map([...attributeTokens(tag)].filter((attr) => attr.kind === 'expression').map((attr) => [attr.name, attr.value.trim()]));
+        const state = bindings.get('value'), choices = bindings.get('options');
+        if (choices && /^[A-Za-z_$][\w$]*$/.test(state || '') && !blocked.has(state)) Object.assign(box, {control:tag,choices,state});
+      }
+    }
+    let output = '', cursor = 0;
+    for (const edit of edits.sort((a, b) => a.start - b.start)) {
+      output += source.slice(cursor, edit.start) + edit.text;
+      cursor = edit.end;
+    }
+    return output + source.slice(cursor);
+  }
+
   // Expand document and SVG templates through one bounded tree walker.
   function expand(input, strict = false) {
     const original = String(input || '');
@@ -231,14 +322,16 @@
       if (original.length > 1000000) throw new Error('Template input limit exceeded');
       const literals = strict ? {source:original,restore:(value) => value} : protect(original, true);
       let source = literals.source;
-      if (!strict && !/\{#(?:each|if)\b|<[A-Za-z][^>]*=\s*\{/.test(source)) return {source:original,unsupported:false};
+      if (!strict && !/\{(?:#(?:each|if)|@body)\b|<[A-Za-z][^>]*=\s*\{/.test(source)) return {source:original,unsupported:false};
+      if (!strict) source = staticStateBoxes(source);
       let quoted = '', end = 0;
       for (const tag of markupTags(source)) {
         let markup = '', cursor = 0;
         for (const attr of attributeTokens(tag)) {
           if (tag.tag === 'cite' && ['refs','ref'].includes(attr.name)) continue;
           if (!['expression','literal'].includes(attr.kind)) continue;
-          const value = attr.kind === 'expression' ? '{#attribute ' + attr.value + '}' : escape(attr.value);
+          const type = tag.tag === 'box' && attr.name === 'border' ? '#border' : '#attribute';
+          const value = attr.kind === 'expression' ? `{${type} ${attr.value}}` : escape(attr.value);
           markup += tag.raw.slice(cursor, attr.start) + '"' + value + '"';
           cursor = attr.end;
         }
@@ -277,9 +370,14 @@
             } while (condition !== undefined);
             if (children.stop !== '/if') throw new Error('Unclosed conditional');
             nodes.push({kind:'if',branches});
+          } else if (!strict && body.startsWith('@body ')) {
+            const state = body.match(/^@body\s+const\s+\[\s*([A-Za-z_$][\w$]*)\s*,\s*[A-Za-z_$][\w$]*\s*\]\s*=\s*DIL\.useState\(([\s\S]+)\)\s*;?$/);
+            const binding = state || body.match(/^@body\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*([\s\S]+?)\s*;?$/);
+            if (!binding || blocked.has(binding[1])) throw new Error('Unsupported template declaration');
+            nodes.push({kind:'binding',name:binding[1],expression:binding[2]});
           } else {
-            const attribute = body.startsWith('#attribute ');
-            nodes.push({kind:'value',expression:attribute ? body.slice(11) : value.body,attribute,raw:source.slice(open, value.end)});
+            const attribute = body.match(/^#(attribute|border)\s+([\s\S]*)$/);
+            nodes.push({kind:'value',expression:attribute ? attribute[2] : value.body,attribute:attribute?.[1],raw:source.slice(open, value.end)});
           }
         }
         if (nested) throw new Error('Unclosed template block');
@@ -289,6 +387,10 @@
         let output = '';
         for (const node of nodes) {
           let fragment = node.literal;
+          if (node.kind === 'binding') {
+            environment[node.name] = expression(node.expression, environment, budget);
+            continue;
+          }
           if (node.kind === 'each') {
             const values = expression(node.expression, environment, budget);
             if (!Array.isArray(values)) throw new Error('Loops require arrays');
@@ -308,8 +410,12 @@
             if (!strict && !node.attribute && !usesLocal) fragment = node.raw;
             else {
               const value = expression(node.expression, environment, budget);
-              if (value === null || !['string','number','boolean'].includes(typeof value) || (typeof value === 'number' && !Number.isFinite(value))) throw new Error('Template output requires a scalar');
-              fragment = escape(value);
+              if (node.attribute === 'border' && value && typeof value === 'object' && !Array.isArray(value)) {
+                fragment = escape(JSON.stringify({size:value.size,color:value.color}));
+              } else {
+                if (!['string','number','boolean'].includes(typeof value) || (typeof value === 'number' && !Number.isFinite(value))) throw new Error('Template output requires a scalar');
+                fragment = escape(value);
+              }
             }
           }
           budget.size += fragment.length;
@@ -325,13 +431,17 @@
   // Parse only the supported component vocabulary; unknown HTML remains literal text.
   function componentTree(source) {
     const root = {tag:'root',children:[]}, stack = [root];
-    const tags = new Set(['writingblock','card','row','box','text','title','caption','divider','list','list-item','bold','italic','icon','link']);
+    const tags = new Set(['writingblock','card','row','box','grid','grid-item','table','table-row','table-cell','text','title','caption','divider','list','list-item','bold','italic','icon','link']);
     let cursor = 0;
     for (const match of markupTags(source)) {
       if (!tags.has(match.tag)) continue;
       const parent = stack.at(-1);
-      parent.children.push({text:source.slice(cursor, match.start)});
       const tag = match.tag;
+      // Reserve the table component for template rows and leave ordinary HTML to Markdown.
+      if (tag === 'table' && (match.closing ? parent.tag !== 'table' : !/^\s*<table-row\b/i.test(source.slice(match.end)))) continue;
+      if (tag === 'table-row' && (match.closing ? parent.tag !== tag : parent.tag !== 'table')) continue;
+      if (tag === 'table-cell' && (match.closing ? parent.tag !== tag : parent.tag !== 'table-row')) continue;
+      parent.children.push({text:source.slice(cursor, match.start)});
       if (match.closing) {
         if (stack.length > 1 && parent.tag === tag) stack.pop();
         else parent.children.push({text:match.raw});
@@ -349,29 +459,71 @@
 
   // Convert component attributes to a fixed, typed set of presentation properties.
   function componentStyle(tag, attrs) {
-    const palette = {primary:'#111827',secondary:'#6b7280',tertiary:'#f3f4f6',success:'#16a34a',danger:'#dc2626',warning:'#d97706',info:'#2563eb',transparent:'transparent'};
-    const color = (value) => /^#[0-9a-f]{3,8}$/i.test(value || '') ? value : palette[value] || '';
+    const palette = {default:'#111827',primary:'#111827',secondary:'#6b7280',tertiary:'#f3f4f6','surface-secondary':'#fafafa',success:'#16a34a',danger:'#dc2626',caution:'#d97706',warning:'#d97706',info:'#2563eb',transparent:'transparent'};
+    const color = (value) => {
+      if (typeof value !== 'string') return '';
+      if (/^#[0-9a-f]{3,8}$/i.test(value)) return value;
+      return own(palette, value) ? palette[value] : '';
+    };
     const length = (value) => /^\d+(?:\.\d+)?$/.test(value || '') ? `${Number(value) * 4}px` : /^\d+(?:\.\d+)?(?:px|%|em|rem)$/.test(value || '') ? value : '';
+    const align = {start:'flex-start',center:'center',end:'flex-end',stretch:'stretch'};
+    const justify = {...align,between:'space-between',evenly:'space-evenly'};
     const styles = [];
     const set = (key, value) => { if (value) styles.push(`${key}:${value}`); };
     if (tag === 'card' || tag === 'writingblock') styles.push('border:1px solid #e5e7eb','border-radius:12px','padding:16px','margin:16px 0','background:#fff','color:#111827');
     if (['card','box'].includes(tag)) styles.push('box-sizing:border-box','display:flex','flex-direction:column',`gap:${length(attrs.gap) || '8px'}`);
-    if (tag === 'row') styles.push('display:flex','flex-wrap:wrap',`align-items:${attrs.align === 'start' ? 'flex-start' : 'center'}`,`justify-content:${attrs.justify === 'between' ? 'space-between' : attrs.justify === 'center' ? 'center' : 'flex-start'}`,`gap:${length(attrs.gap) || '8px'}`);
+    if (tag === 'row') styles.push('display:flex','flex-wrap:wrap',`gap:${length(attrs.gap) || '8px'}`);
+    if (tag === 'box' || tag === 'row') {
+      set('align-items', own(align, attrs.align) ? align[attrs.align] : tag === 'row' ? 'center' : '');
+      set('justify-content', own(justify, attrs.justify) ? justify[attrs.justify] : '');
+    }
+    if (tag === 'row' || tag === 'table-cell') set('width', length(attrs.width));
+    if (tag === 'grid') {
+      // Use equal-width tracks so long labels wrap within their cell.
+      const columns = Number(attrs.columns);
+      const count = Number.isInteger(columns) && columns >= 1 && columns <= 12 ? columns : 1;
+      styles.push('display:grid',`grid-template-columns:repeat(${count},minmax(0,1fr))`,`gap:${length(attrs.gap) || '8px'}`);
+    }
+    if (tag === 'grid-item') styles.push('display:flex','flex-direction:column','justify-content:center','min-width:0');
     if (tag === 'box') {
       set('background', color(attrs.background)); set('width', length(attrs.width || attrs.size)); set('height', length(attrs.height || attrs.size));
-      set('padding', length(attrs.padding || attrs.p)); set('border-radius', {full:'9999px',sm:'4px',md:'8px',lg:'12px'}[attrs.radius]);
+      set('padding', length(attrs.padding || attrs.p)); set('border-radius', {full:'9999px',sm:'4px',md:'8px',lg:'12px',xl:'16px'}[attrs.radius]);
       if (attrs.width || attrs.size) styles.push('flex-shrink:0');
       if (/^\d+(?:\.\d+)?$/.test(attrs.flex || '')) set('flex', attrs.flex);
       if (attrs.border === 'true') styles.push('border:1px solid #e5e7eb');
+      else if (attrs.border?.startsWith('{')) {
+        // Accept only a numeric width and a color from the component palette or hex notation.
+        try {
+          const border = JSON.parse(attrs.border);
+          const paint = color(border.color);
+          if (Number.isFinite(border.size) && border.size >= 0 && paint) set('border', `${border.size}px solid ${paint}`);
+        } catch (_) { /* Invalid border declarations have no visual effect. */ }
+      }
     }
     if (['text','caption','title','icon'].includes(tag)) {
-      set('color', color(attrs.color)); set('font-size', {xs:'.75em',sm:'.875em',md:'1em',lg:'1.125em'}[attrs.size]);
+      set('color', color(attrs.color)); set('font-size', {'2xs':'.7em',xs:'.8em',sm:'.9em',md:'1em',lg:'1.125em',xl:'1.4em'}[attrs.size]);
       set('font-weight', {normal:'400',medium:'500',semibold:'600',bold:'700'}[attrs.weight]);
+      if (['start','center','end','left','right'].includes(attrs.textAlign)) set('text-align', attrs.textAlign);
+      if (attrs.tabularNums === 'true') set('font-variant-numeric', 'tabular-nums');
       if (tag === 'caption') styles.push('color:#6b7280','font-size:.8em','margin:0');
       if (tag === 'title') styles.push('font-weight:600','margin:0');
     }
     return styles.join(';');
   }
+
+  // Recognize common UI icons using fixed shapes and plain-text Markdown equivalents.
+  const circleIcon = '<circle cx="12" cy="12" r="9"/>';
+  const iconShapes = {
+    server:['▤','<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/>'],
+    'server-crash':['⚠','<path d="M9 10H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5m5 0h4a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-4M8 14H5a2 2 0 0 0-2 2v3a2 2 0 0 0 2 2h5m5 0h4a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2h-3m-2-8-4 7h5l-4 5M7 6.5h.01M7 17.5h.01"/>'],
+    cloud:['☁︎','<path d="M7 18a5 5 0 1 1 .3-10 6 6 0 0 1 11 2 4 4 0 0 1 .2 8Z"/>'],
+    'arrow-right-left':['⇄','<path d="M3 7h16m-4-4 4 4-4 4m6 6H5m4-4-4 4 4 4"/>'],
+    'check-circle':['✓',circleIcon + '<path d="m8 12 3 3 5-6"/>'],
+    'alert-circle':['!',circleIcon + '<path d="M12 7v6m0 3h.01"/>'],
+    'x-circle':['×',circleIcon + '<path d="m9 9 6 6m0-6-6 6"/>'],
+    'circle-minus':['−',circleIcon + '<path d="M8 12h8"/>'],
+    'alert-triangle':['⚠','<path d="M12 3 2 21h20L12 3Zm0 7v4m0 3h.01"/>']
+  };
 
   // Render component structure while delegating ordinary prose and code to Markdown.
   function renderComponents(input, format, options = {}) {
@@ -394,7 +546,7 @@
       const attrs = node.attrs || {}, tag = node.tag;
       const children = (childInline = false) => node.children.map((child) => render(child, childInline, target, !['root','writingblock'].includes(tag))).join('');
       if (tag === 'root') return children();
-      if (target === 'md' && options.htmlAllowed && ['card','row','box','writingblock'].includes(tag)) return `\n\n${render(node, inline, 'html')}\n\n`;
+      if (target === 'md' && options.htmlAllowed && ['card','row','box','grid','table','writingblock'].includes(tag)) return `\n\n${render(node, inline, 'html')}\n\n`;
       if (tag === 'writingblock') {
         const documentNodes = node.children.map((child, index) => index === 0 && child.text !== undefined ? {...child,text:literals.restore(child.text).trimStart().replace(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/, (_match, yaml) => `\n\n\`\`\`yaml\n${yaml}\n\`\`\`\n\n`)} : child);
         const label = attrs.subject || attrs.title || 'Writing';
@@ -402,12 +554,41 @@
         if (target === 'md') return `\n\n> **${escape(label)}**\n>\n${body.split('\n').map((line) => `> ${line}`).join('\n')}\n\n`;
         return `<section class="writing-block" style="${componentStyle(tag, attrs)}"><div style="color:#6b7280;border-bottom:1px solid #e5e7eb;padding-bottom:8px;margin-bottom:12px">${escape(label)}</div>${body}</section>`;
       }
+      // Build native tables and keep the same rows in portable Markdown.
+      if (tag === 'table') {
+        const rows = node.children.filter((row) => row.tag === 'table-row').map((row) => row.children.filter((cell) => cell.tag === 'table-cell'));
+        const first = rows[0] || [];
+        const hasHeader = first.length > 1 && first.every((cell) => {
+          const content = cell.children.filter((child) => child.text === undefined || child.text.trim());
+          return content.length === 1 && (content[0].tag === 'bold' || /^\*\*[^*]+\*\*$/.test(content[0].text?.trim()));
+        });
+        const cellContents = (cell, output) => cell.children.map((child) => render(child, true, output, true)).join('').trim();
+        if (target === 'md') {
+          const columns = Math.max(0, ...rows.map((row) => row.length));
+          if (!columns) return '';
+          const rowMarkdown = (row) => `| ${Array.from({length:columns}, (_item, index) => row[index] ? cellContents(row[index], 'md').replace(/\s*\n\s*/g, ' ').replace(/(?<!\\)\|/g, '\\|') : '').join(' | ')} |`;
+          const lines = [rowMarkdown(hasHeader ? first : []), `| ${Array(columns).fill('---').join(' | ')} |`, ...rows.slice(hasHeader ? 1 : 0).map(rowMarkdown)];
+          return `\n\n${lines.join('\n')}\n\n`;
+        }
+        const rowHtml = (row, cellTag) => `<tr>${row.map((cell) => `<${cellTag}${cellTag === 'th' ? ' scope="col"' : ''} style="${componentStyle('table-cell', cell.attrs)}">${cellContents(cell, 'html')}</${cellTag}>`).join('')}</tr>`;
+        const head = hasHeader ? `<thead>${rowHtml(first, 'th')}</thead>` : '';
+        return `<div class="table-wrap"><table class="rich-table">${head}<tbody>${rows.slice(hasHeader ? 1 : 0).map((row) => rowHtml(row, 'td')).join('')}</tbody></table></div>`;
+      }
       if (tag === 'icon') {
-        const glyph = {x:'×',cross:'×',circle:'●',dot:'●','arrow-right':'→',check:'✓'}[attrs.name] || `[${attrs.name || 'icon'}]`;
+        const name = attrs.name === 'check-circle-2' ? 'check-circle' : attrs.name;
+        const glyphs = {x:'×',cross:'×',circle:'●',dot:'●','arrow-right':'→','arrow-down':'↓',check:'✓'};
+        const [glyph, shape] = own(iconShapes, name) ? iconShapes[name] : [own(glyphs, name) ? glyphs[name] : `[${name || 'icon'}]`];
+        if (shape && target === 'html') return `<span style="${componentStyle(tag, attrs)};line-height:1"><svg aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${shape}</svg></span>`;
         return target === 'md' ? glyph : `<span style="${componentStyle(tag, attrs)}">${escape(glyph)}</span>`;
       }
-      if (tag === 'divider') return target === 'md' ? '\n\n---\n\n' : '<hr>';
+      if (tag === 'divider') return target === 'md' ? '\n\n---\n\n' : attrs.color === 'subtle' ? '<hr style="width:100%;margin:8px 0;border-color:#e5e7eb">' : '<hr>';
       if (target === 'md') {
+        if (['grid','grid-item','box'].includes(tag)) {
+          const blocks = node.children.map((child) => render(child, false, target, true).trim()).filter(Boolean);
+          if (blocks.length) return `\n\n${blocks.join('\n\n')}\n\n`;
+          if (tag === 'box' && attrs.background) return '■';
+          return '';
+        }
         const body = children(['row','title','text','caption','bold','italic','link'].includes(tag)).trim();
         if (tag === 'title' || tag === 'bold') return `**${body}**`;
         if (tag === 'caption' || tag === 'italic') return `*${body}*`;
@@ -417,12 +598,12 @@
           return `\n\n${lines.join('\n')}\n\n`;
         }
         if (tag === 'list-item') return `\n- ${body}`;
-        if (tag === 'box' && !body && attrs.background) return options.htmlAllowed ? `<span style="display:inline-block;${componentStyle(tag, attrs)}"></span>` : '■';
-        return ['card','list'].includes(tag) ? `\n\n${body}\n\n` : tag === 'row' ? `\n${node.children.map((child) => render(child, true, target).trim()).filter(Boolean).join(' | ')}\n` : body;
+        return tag === 'card' ? `\n\n${body}\n\n` : tag === 'row' ? `\n${node.children.map((child) => render(child, true, target).trim()).filter(Boolean).join(' | ')}\n` : body;
       }
       const element = {card:'section',row:'div',box:'div',text:'span',title:'h3',caption:'p',list:attrs.marker === 'number' ? 'ol' : 'ul','list-item':'li',bold:'strong',italic:'em',link:'a'}[tag] || 'div';
       const href = tag === 'link' && /^(?:https?:\/\/|mailto:|#|\.\.?\/)/i.test(attrs.href || '') ? ` href="${escape(attrs.href)}"` : '';
-      return `<${element}${href} style="${componentStyle(tag, attrs)}">${children(['row','text','title','caption','bold','italic','link'].includes(tag))}</${element}>`;
+      const className = tag === 'box' && attrs.border ? ' class="rich-box"' : '';
+      return `<${element}${href}${className} style="${componentStyle(tag, attrs)}">${children(['row','text','title','caption','bold','italic','link'].includes(tag))}</${element}>`;
     };
     return render(tree);
   }

@@ -4,6 +4,8 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-02
 // Revision History:
+//   2026-12-02 - Cover component layout, native tables, and state snapshots.
+//   2026-12-02 - Cover interpolated geometry and box borders in a mixed reply.
 //   2026-12-02 - Initial shared-parser checks and optional supplied-document checks.
 // ---------------------------------------------------------------------------
 (async () => {
@@ -72,6 +74,42 @@
     assert(!exportedMatrix.files.find((file) => file.name.endsWith('.html')).content.includes('Diagram unavailable'), 'Generated diagrams resolve through the same renderer used for packaged exports');
     const matrixDoc = parse(exportedMatrix.files.find((file) => file.name.endsWith('.html')).content);
     assert(['Standby','Exercise','Recovery'].every((label) => [...matrixDoc.querySelectorAll('strong')].some((node) => node.textContent === label)), 'Component indentation does not turn later generated state headings into code');
+
+    // Exercise a static diagram followed by interpolated geometry, a rich status row, and prose.
+    const mixed = '## Overview\n\n<card gap={2}><svg viewBox="0 0 200 100"><text x="10" y="30">Overview</text></svg></card>\n\n## Details\n\n<card><svg viewBox="0 0 200 100">{#each [10,40] as x}<path d={`M${x + 5} 10 V${60}`} stroke="#123456"/>{/each}</svg>{#each [{label:"Ready",color:"#123456"}] as state}<box border={{size:1,color:state.color}}><text>{state.label}</text><icon name="arrow-down"/></box>{/each}</card>\n\nKeep `inline code` and this paragraph.\n\n```jsx\n<path d={`M${x} 10 V60`}/>\n```';
+    const mixedConv = makeConversation(mixed);
+    const mixedExport = await richTest.exportConversation('mixed', {md:true,html:true,images:true}, '', {}, mixedConv);
+    const mixedDoc = parse(mixedExport.files.find((file) => file.name.endsWith('.html')).content);
+    const mixedSvgs = mixedConv.mapping.answer.message.metadata?.cgx_dom_diagrams || [];
+    assert(mixedExport.imageFailures === 0 && mixedDoc.querySelectorAll('figure.diagram img').length === 2 && mixedExport.files.filter((file) => file.name.endsWith('.png')).length === 2, 'A later interpolated SVG does not prevent either diagram from packaging');
+    assert(mixedSvgs[1]?.svg.includes('d="M15 10 V60"') && mixedSvgs[1].svg.includes('d="M45 10 V60"'), 'SVG geometry interpolates each loop value into a path string');
+    assert(mixedDoc.querySelector('div[style*="border:1px solid #123456"]').textContent === 'Ready↓', 'Structured border color and the arrow render in the status box');
+    assert([...mixedDoc.querySelectorAll('h2')].some((heading) => heading.textContent === 'Overview') && mixedDoc.querySelector('p code').textContent === 'inline code' && mixedDoc.querySelector('pre code').textContent.includes('d={`M${x} 10 V60`}'), 'Mixed replies preserve Markdown headings, prose, and literal code');
+    assert(CGXRich.expand('<svg><path d={`M${getValue()} 10`}/></svg>', true).unsupported, 'Template interpolation rejects function calls');
+
+    // Cover the component layouts and data bindings used in mixed prose replies.
+    const layout = '<box border radius="lg" padding={3}><grid columns="3" gap={2}><grid-item><box align="center"><icon name="server"/><text>Source</text></box></grid-item><grid-item><icon name="arrow-right-left"/><text>Transfer</text></grid-item><grid-item><icon name="cloud"/><text>Destination</text></grid-item></grid></box>';
+    const layoutResult = render(layout), layoutDoc = parse(layoutResult.html);
+    const grid = layoutDoc.querySelector('div[style*="grid-template-columns:repeat(3,minmax(0,1fr))"]');
+    assert(grid?.children.length === 3 && grid.querySelector('div[style*="align-items:center"]')?.textContent === 'Source', 'Grids keep three tracks, correct child order, and centered box contents');
+    assert(grid.querySelectorAll('svg[aria-hidden="true"]').length === 3 && !layoutResult.html.includes('[server]'), 'Known component icons render as decorative shapes in HTML');
+    assert(!layoutResult.md.includes('<grid') && ['Source','Transfer','Destination'].every((value) => layoutResult.md.includes(value)), 'Pure Markdown retains each grid item without component syntax');
+
+    const routes = '<box border><table><table-row><table-cell width="37%">**Destination**</table-cell><table-cell>**Next hop**</table-cell></table-row><table-row><table-cell><text>`192.0.2.0/24`</text></table-cell><table-cell>Primary | backup</table-cell></table-row></table><caption>Saved routes</caption></box>';
+    const routesResult = render(routes), routesDoc = parse(routesResult.html);
+    const routeTable = routesDoc.querySelector('.rich-box table');
+    assert(routeTable?.querySelector('th[scope="col"][style="width:37%"]')?.textContent === 'Destination' && routeTable.querySelector('tbody td code')?.textContent === '192.0.2.0/24', 'Table component preserves column width, header semantics, and inline code');
+    assert(routeTable.closest('.rich-box').querySelector('p')?.textContent === 'Saved routes' && routesResult.md.includes('Primary \\| backup'), 'Table wrappers keep the following caption inside the box and escape Markdown cell pipes');
+    const log = render('<table><table-row><table-cell>**Ready**</table-cell><table-cell>Begin recovery</table-cell></table-row><table-row><table-cell>**Done**</table-cell><table-cell>Check traffic</table-cell></table-row></table>');
+    assert(!parse(log.html).querySelector('thead') && parse(log.html).querySelectorAll('tbody tr').length === 2 && log.md.includes('| **Ready** | Begin recovery |'), 'Headerless component tables retain every data row');
+
+    const statesSource = '## Before the selector\n\n{@body const [stage,setStage] = DIL.useState("test")}\n{@body const steps = {test:["Fence the source"],recover:["Bring up the gateway"]}}\n<box border><segmented-control value={stage} onChange={setStage} options={[{label:"Test",value:"test"},{label:"Recover",value:"recover"}]}/><title>{stage}</title>{#each steps[stage] as step}<row><icon name="check-circle-2"/><text>{step}</text></row>{/each}</box>\n\n## After the selector';
+    const stateResult = render(statesSource), stateDoc = parse(stateResult.html);
+    const snapshots = [...stateDoc.querySelectorAll('.rich-box')];
+    assert(snapshots.map((snapshot) => snapshot.querySelector('h3')?.textContent).join(',') === 'test,recover' && snapshots[1].textContent.includes('Bring up the gateway'), 'Segmented controls export both bounded state snapshots in source order');
+    assert(stateDoc.querySelectorAll('h2').length === 2 && !/\{@body|\{#each|segmented-control|Original source is preserved/.test(stateResult.md), 'State declarations preserve surrounding prose and leave both states readable in Markdown');
+    assert(CGXRich.expand('{@body const choices = getChoices()}<text>{choices}</text>').unsupported, 'Body bindings reject unrecognized runtime calls');
+
     const joplin = await richTest.exportConversation('joplin', {format:'jex',md:true,html:false,images:true,files:true,json:false,thinking:false,mdHtml:false,jexCompactHtml:true,branches:false,embeddedMd:true,modernEmbeddedMd:true}, '', {}, makeConversation(writing + '\n\n' + palette + '\n\n' + matrix));
     const joplinMarkdown = joplin.files.find((file) => file.name.endsWith('.modern.joplin.md'))?.content || '';
     assert(joplin.files.filter((file) => file.name.endsWith('.png')).length === 3 && joplinMarkdown.includes('images/img-002.png') && joplinMarkdown.includes('Sample document') && joplinMarkdown.includes('Second arbitrary description') && !joplinMarkdown.includes('</WritingBlock>'), 'Joplin export options retain writing content, palette entries, and linked state-diagram resources');

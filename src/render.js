@@ -4,6 +4,7 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-02
 // Revision History:
+//   2026-12-02 - Style component boxes and preserve native component table wrappers.
 //   2026-12-02 - Share document template and component parsing across formats.
 //   2026-12-02 - Preserve nested legend rows and use concise citation labels.
 //   2026-12-02 - Include adjacent legend symbols and labels in diagram assets.
@@ -727,7 +728,7 @@
     md = sanitizeMarkdownLinks(clean(md)).replace(/ {2,}\(\[/g, " ([").replace(/\n{3,}/g, "\n\n").replace(/^\n+|\n+$/g, '');
     let html = CGXRich.renderComponents(sanitizeMarkdownLinks(clean(src)).replace(/ {2,}(CGXT\d+Z)/g, " $1").replace(/^\n+|\n+$/g, ''), "html");
     for (const [t, h] of tokens) html = html.split(`<p>${t}</p>`).join(h).split(t).join(h);
-    html = html.replace(/<table>/g, '<div class="table-wrap"><table>').replace(/<\/table>/g, "</table></div>");
+    html = html.replace(/<table>[\s\S]*?<\/table>/g, (table) => `<div class="table-wrap">${table}</div>`);
     return { md, html };
   }
 
@@ -1167,11 +1168,13 @@ header.conv p{margin:2px 0 0;color:var(--muted);font-size:13px}
 .body ul,.body ol{margin:0 0 16px;padding-left:26px}
 .body li{margin:4px 0}
 .body hr{border:0;border-top:1px solid var(--line);margin:28px 0}
+.body>.rich-box{margin:16px 0}
 .body pre{background:var(--card);border-radius:12px;padding:14px 16px;overflow-x:auto;font-size:14px;line-height:1.55}
 .body code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.875em}
 .body :not(pre)>code{background:var(--chip);padding:2px 5px;border-radius:5px}
 .body blockquote{margin:0 0 16px;padding-left:16px;border-left:3px solid var(--line);color:var(--muted)}
 .table-wrap{overflow-x:auto;margin:4px 0 20px}
+.rich-box>.table-wrap{margin:0}
 table{border-collapse:collapse;width:100%;font-size:15px;line-height:1.7}
 th,td{padding:10px 20px 10px 0;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
 th:last-child,td:last-child{padding-right:0}
