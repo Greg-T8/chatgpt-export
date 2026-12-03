@@ -4,6 +4,11 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-03
 // Revision History:
+//   2026-12-03 - Render site favicon components as local neutral symbols.
+//   2026-12-03 - Render network icons and contain unknown icon fallbacks.
+//   2026-12-03 - Preserve Markdown tables containing styled text components.
+//   2026-12-03 - Render rich columns, badges, and filled status icons.
+//   2026-12-03 - Preserve external link bindings for citation resolution.
 //   2026-12-03 - Evaluate bounded numeric rounding in diagram templates.
 //   2026-12-03 - Support bounded Array.from repetition and scorecard components.
 //   2026-12-02 - Export grids, tables, icons, and static views of state controls.
@@ -379,7 +384,7 @@
             cursor = attr.end;
             continue;
           }
-          if (tag.tag === 'cite' && ['refs','ref'].includes(attr.name)) continue;
+          if ((tag.tag === 'cite' && ['refs','ref'].includes(attr.name)) || (tag.tag === 'link' && ['url','href'].includes(attr.name) && attr.kind === 'expression')) continue;
           if (!['expression','literal'].includes(attr.kind)) continue;
           const type = tag.tag === 'box' && attr.name === 'border' ? '#border' : '#attribute';
           const value = attr.kind === 'expression' ? `{${type} ${attr.value}}` : escape(attr.value);
@@ -482,12 +487,14 @@
   // Parse only the supported component vocabulary; unknown HTML remains literal text.
   function componentTree(source) {
     const root = {tag:'root',children:[]}, stack = [root];
-    const tags = new Set(['writingblock','card','row','box','grid','grid-item','table','table-row','table-cell','text','title','caption','divider','spacer','checkbox','button','list','list-item','bold','italic','icon','link']);
+    const tags = new Set(['writingblock','card','row','col','box','grid','grid-item','table','table-row','table-cell','text','title','caption','badge','divider','spacer','checkbox','button','list','list-item','bold','italic','icon','favicon','link']);
     let cursor = 0;
     for (const match of markupTags(source)) {
       if (!tags.has(match.tag)) continue;
       const parent = stack.at(-1);
       const tag = match.tag;
+      // Keep ordinary HTML table column elements outside component containers.
+      if (tag === 'col' && parent.tag === 'root') continue;
       // Reserve the table component for template rows and leave ordinary HTML to Markdown.
       if (tag === 'table' && (match.closing ? parent.tag !== 'table' : !/^\s*<table-row\b/i.test(source.slice(match.end)))) continue;
       if (tag === 'table-row' && (match.closing ? parent.tag !== tag : parent.tag !== 'table')) continue;
@@ -500,7 +507,7 @@
         const attrs = Object.create(null);
         for (const attr of attributeTokens(match)) if (attr.kind !== 'expression') attrs[attr.name] = decodeEntities(attr.value);
         const node = {tag,attrs,children:[]}; parent.children.push(node);
-        if (!match.selfClosing && !['divider','spacer','icon'].includes(tag)) stack.push(node);
+        if (!match.selfClosing && !['divider','spacer','icon','favicon'].includes(tag)) stack.push(node);
       }
       cursor = match.end;
     }
@@ -522,9 +529,9 @@
     const styles = [];
     const set = (key, value) => { if (value) styles.push(`${key}:${value}`); };
     if (tag === 'card' || tag === 'writingblock') styles.push('border:1px solid #e5e7eb','border-radius:12px','padding:16px','margin:16px 0','background:#fff','color:#111827');
-    if (['card','box'].includes(tag)) styles.push('box-sizing:border-box','display:flex','flex-direction:column',`gap:${length(attrs.gap) || '8px'}`);
+    if (['card','box','col'].includes(tag)) styles.push('box-sizing:border-box','display:flex','flex-direction:column',`gap:${length(attrs.gap) || '8px'}`);
     if (tag === 'row') styles.push('display:flex','flex-wrap:wrap',`gap:${length(attrs.gap) || '8px'}`);
-    if (tag === 'box' || tag === 'row') {
+    if (tag === 'box' || tag === 'row' || tag === 'col') {
       set('align-items', own(align, attrs.align) ? align[attrs.align] : tag === 'row' ? 'center' : '');
       set('justify-content', own(justify, attrs.justify) ? justify[attrs.justify] : '');
     }
@@ -536,6 +543,12 @@
       styles.push('display:grid',`grid-template-columns:repeat(${count},minmax(0,1fr))`,`gap:${length(attrs.gap) || '8px'}`);
     }
     if (tag === 'grid-item') styles.push('display:flex','flex-direction:column','justify-content:center','min-width:0');
+    if (tag === 'badge') {
+      // Use a fixed palette for compact status labels.
+      const tones = {danger:['#fee2e2','#991b1b'],success:['#dcfce7','#166534'],warning:['#fef3c7','#92400e'],info:['#dbeafe','#1e40af']};
+      const tone = own(tones, attrs.color) ? tones[attrs.color] : ['#f3f4f6','#374151'];
+      styles.push('display:inline-block','border-radius:9999px','padding:2px 8px','font-size:.8em','font-weight:600',`background:${tone[0]}`,`color:${tone[1]}`);
+    }
     if (tag === 'box') {
       set('background', color(attrs.background)); set('width', length(attrs.width || attrs.size));
       set('height', /^\d+(?:\.\d+)?$/.test(attrs.height || '') ? `${attrs.height}px` : length(attrs.height || attrs.size));
@@ -567,10 +580,12 @@
   const circleIcon = '<circle cx="12" cy="12" r="9"/>';
   const iconShapes = {
     server:['▤','<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/>'],
+    network:['⌘','<rect x="9" y="2" width="6" height="5" rx="1"/><rect x="2" y="17" width="6" height="5" rx="1"/><rect x="16" y="17" width="6" height="5" rx="1"/><path d="M12 7v5M5 17v-5h14v5"/>'],
     'server-crash':['⚠','<path d="M9 10H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5m5 0h4a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-4M8 14H5a2 2 0 0 0-2 2v3a2 2 0 0 0 2 2h5m5 0h4a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2h-3m-2-8-4 7h5l-4 5M7 6.5h.01M7 17.5h.01"/>'],
     cloud:['☁︎','<path d="M7 18a5 5 0 1 1 .3-10 6 6 0 0 1 11 2 4 4 0 0 1 .2 8Z"/>'],
     'arrow-right-left':['⇄','<path d="M3 7h16m-4-4 4 4-4 4m6 6H5m4-4-4 4 4 4"/>'],
     'check-circle':['✓',circleIcon + '<path d="m8 12 3 3 5-6"/>'],
+    'check-circle-filled':['✓','<circle cx="12" cy="12" r="9" fill="currentColor" stroke="none"/><path d="m8 12 3 3 5-6" stroke="white"/>'],
     'alert-circle':['!',circleIcon + '<path d="M12 7v6m0 3h.01"/>'],
     'x-circle':['×',circleIcon + '<path d="m9 9 6 6m0-6-6 6"/>'],
     'circle-minus':['−',circleIcon + '<path d="M8 12h8"/>'],
@@ -580,7 +595,33 @@
   // Render component structure while delegating ordinary prose and code to Markdown.
   function renderComponents(input, format, options = {}) {
     const literals = protect(String(input));
-    const tree = componentTree(literals.source);
+    // Normalize inline text components before splitting the surrounding Markdown table.
+    const lines = literals.source.split('\n');
+    const tableInline = new Map();
+    const delimiter = (line) => {
+      const cells = line.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/);
+      return cells.length >= 2 && cells.every((cell) => /^\s*:?-{3,}:?\s*$/.test(cell));
+    };
+    for (let index = 0; index + 1 < lines.length; index++) {
+      if (!lines[index].includes('|') || !delimiter(lines[index + 1])) continue;
+      for (let row = index; row < lines.length && lines[row].includes('|'); row++) {
+        lines[row] = lines[row].replace(/<text\b[^>]*>[\s\S]*?<\/text\s*>/gi, (fragment) => {
+          const tag = markupTag(fragment, 0), attrs = Object.create(null);
+          if (!tag) return fragment;
+          for (const attr of attributeTokens(tag)) if (attr.kind !== 'expression') attrs[attr.name] = decodeEntities(attr.value);
+          const body = fragment.slice(tag.end).replace(/<\/text\s*>$/i, '');
+          if (format === 'html') {
+            // Restore only our own typed styling after Markdown has escaped raw HTML.
+            let marker = `CGXTABLE${tableInline.size}Z`;
+            while (literals.source.includes(marker)) marker += 'Z';
+            tableInline.set(marker, `<span style="${componentStyle('text', attrs)}">${globalThis.marked.parseInline(body)}</span>`);
+            return marker;
+          }
+          return options.htmlAllowed ? `<span style="${componentStyle('text', attrs)}">${body}</span>` : body;
+        });
+      }
+    }
+    const tree = componentTree(lines.join('\n'));
     const markdown = globalThis.marked;
     const dedent = (value) => {
       const lines = value.split('\n'), nonempty = lines.filter((line) => line.trim() && !/^(?:CGXT\d+Z|!\[[^\]]*\]\(CGXIMG\d+Z\))$/.test(line.trim()));
@@ -631,7 +672,24 @@
         const glyphs = {x:'×',cross:'×',circle:'●',dot:'●','arrow-right':'→','arrow-down':'↓',check:'✓'};
         const [glyph, shape] = own(iconShapes, name) ? iconShapes[name] : [own(glyphs, name) ? glyphs[name] : `[${name || 'icon'}]`];
         if (shape && target === 'html') return `<span style="${componentStyle(tag, attrs)};line-height:1"><svg aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${shape}</svg></span>`;
+        if (target === 'html' && !own(glyphs, name)) {
+          // Bound an unknown icon to one glyph while retaining its name for assistive technology.
+          return `<span role="img" aria-label="${escape(name || 'icon')}" title="${escape(name || 'icon')}" style="${componentStyle(tag, attrs)};display:inline-block;line-height:1">◇</span>`;
+        }
         return target === 'md' ? glyph : `<span style="${componentStyle(tag, attrs)}">${escape(glyph)}</span>`;
+      }
+      if (tag === 'favicon') {
+        // Use a local neutral site symbol because the address is not an icon URL.
+        if (target === 'md') return '';
+        let hostname = '';
+        try {
+          const url = new URL(attrs.url || '');
+          if (['https:','http:'].includes(url.protocol) && !url.username && !url.password) hostname = url.hostname;
+        } catch (_) { /* Invalid addresses still receive a neutral symbol. */ }
+        const requested = /^(\d{1,3})(?:px)?$/.exec(attrs.size || '');
+        const size = requested ? Math.max(8, Math.min(64, Number(requested[1]))) : 16;
+        const label = hostname ? `Website: ${hostname}` : 'Website';
+        return `<span role="img" aria-label="${escape(label)}" style="display:inline-flex;flex:0 0 ${size}px;line-height:1"><svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-3 3-3 15 0 18M12 3c3 3 3 15 0 18"/></svg></span>`;
       }
       if (tag === 'divider') return target === 'md' ? '\n\n---\n\n' : attrs.color === 'subtle' ? '<hr style="width:100%;margin:8px 0;border-color:#e5e7eb">' : '<hr>';
       if (tag === 'spacer') return target === 'md' ? '' : '<span style="flex:1"></span>';
@@ -642,7 +700,7 @@
       }
       if (tag === 'button') return '';
       if (target === 'md') {
-        if (['grid','grid-item','box'].includes(tag)) {
+        if (['grid','grid-item','box','col'].includes(tag)) {
           const blocks = node.children.map((child) => render(child, false, target, true).trim()).filter(Boolean);
           if (blocks.length) return `\n\n${blocks.join('\n\n')}\n\n`;
           if (tag === 'box' && attrs.background) return '■';
@@ -659,12 +717,14 @@
         if (tag === 'list-item') return `\n- ${body}`;
         return tag === 'card' ? `\n\n${body}\n\n` : tag === 'row' ? `\n${node.children.map((child) => render(child, true, target).trim()).filter(Boolean).join(' | ')}\n` : body;
       }
-      const element = {card:'section',row:'div',box:'div',text:'span',title:'h3',caption:'p',list:attrs.marker === 'number' ? 'ol' : 'ul','list-item':'li',bold:'strong',italic:'em',link:'a'}[tag] || 'div';
+      const element = {card:'section',row:'div',box:'div',text:'span',badge:'span',title:'h3',caption:'p',list:attrs.marker === 'number' ? 'ol' : 'ul','list-item':'li',bold:'strong',italic:'em',link:'a'}[tag] || 'div';
       const href = tag === 'link' && /^(?:https?:\/\/|mailto:|#|\.\.?\/)/i.test(attrs.href || '') ? ` href="${escape(attrs.href)}"` : '';
       const className = tag === 'box' && attrs.border ? ' class="rich-box"' : '';
-      return `<${element}${href}${className} style="${componentStyle(tag, attrs)}">${children(['row','text','title','caption','bold','italic','link'].includes(tag))}</${element}>`;
+      return `<${element}${href}${className} style="${componentStyle(tag, attrs)}">${children(['row','text','title','caption','badge','bold','italic','link'].includes(tag))}</${element}>`;
     };
-    return render(tree);
+    let result = render(tree);
+    for (const [marker, html] of tableInline) result = result.split(marker).join(html);
+    return result;
   }
 
   globalThis.CGXRich = {expand,renderComponents,protect,codeRanges};

@@ -4,6 +4,11 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-03
 // Revision History:
+//   2026-12-03 - Cover safe local rendering of site favicon components.
+//   2026-12-03 - Cover network icons and bounded unknown-icon fallbacks.
+//   2026-12-03 - Cover styled components inside Markdown tables.
+//   2026-12-03 - Cover columns, badges, filled icons, and user links.
+//   2026-12-03 - Cover paired links with resolved and missing data bindings.
 //   2026-12-03 - Cover numeric rounding in nested diagram templates.
 //   2026-12-03 - Cover bounded array repetition and scorecard rendering.
 //   2026-12-02 - Cover component layout, native tables, and state snapshots.
@@ -41,10 +46,27 @@
     assert(['Array.from({length:257})','Array.from({length:-1})','Array.from({length:3}, fn)','getItems()'].every((call) => CGXRich.expand(`{#each ${call} as item}{item}{/each}`).unsupported), 'Other calls and unsafe array lengths remain unsupported');
     const scorecard = parse(render('<card><row><box flex={1}><box height={8} background="surface-tertiary"><box width="80%" background="#16a34a"/></box></box><text>8/10</text></row><row>Overall<spacer/><text>5.8/10</text></row></card>').html);
     assert(scorecard.querySelector('[style*="background:#f3f4f6"][style*="height:8px"]') && scorecard.querySelector('[style*="width:80%"]') && scorecard.querySelector('[style="flex:1"]') && scorecard.body.textContent.includes('5.8/10'), 'Scorecards retain tracks, colored widths, scores, and spacing');
+    const status = render('<card><row><col gap={1}><title>Assessment</title><caption>Details</caption></col><badge color="danger">Not viable</badge><icon name="check-circle-filled" color="success"/></row></card>');
+    const statusDoc = parse(status.html);
+    assert(statusDoc.querySelector('div[style*="flex-direction:column"][style*="gap:4px"] h3') && statusDoc.querySelector('span[style*="background:#fee2e2"]')?.textContent === 'Not viable' && statusDoc.querySelector('svg circle[fill="currentColor"]'), 'Columns, status badges, and filled status icons render without literal component markup');
+    assert(!/<\/?(?:col|badge)\b|\[check-circle-filled\]/.test(status.html) && status.md.includes('Not viable') && !status.md.includes('<col'), 'Status content remains readable in HTML and pure Markdown');
+    const userConv = makeConversation('Literal **bold** and [reference](https://example.com/guide) and [bad](javascript:alert(1)) <script>bad</script>');
+    userConv.mapping.answer.message.author.role = 'user';
+    const userResult = CGX.buildTurns(userConv, CGX.createContext(), null, {})[0];
+    const userDoc = parse(userResult.html.join(''));
+    assert(userDoc.querySelector('a[href="https://example.com/guide"]')?.textContent === 'reference' && !userDoc.querySelector('script,strong') && userDoc.body.textContent.includes('**bold**') && userDoc.body.textContent.includes('[bad](javascript:alert(1))'), 'User links render safely while other user text stays literal');
     const checklistSource = '{@body const criteria=["First","Second"]}{@body const [checks,setChecks]=DIL.useState(criteria.map(()=>false))}<card><caption>{checks.filter(Boolean).length} of {criteria.length} passed</caption>{#each criteria as item,i}<checkbox checked={checks[i]} onChange={v=>setChecks(v)}>{item}</checkbox>{/each}<button onClick={()=>run()}>Copy</button></card>';
     const checklistResult = render(checklistSource), checklistDoc = parse(checklistResult.html);
     assert(checklistDoc.body.textContent.includes('0 of 2 passed') && checklistDoc.body.textContent.includes('☐ First') && checklistResult.md.includes('- [ ] Second') && !checklistResult.html.includes('onChange') && !checklistDoc.body.textContent.includes('Copy'), 'Interactive checklists export their initial state without executing handlers');
     assert(CGX.expandRichSource('{#each getItems() as item}<text>{item}</text>{/each}').source.includes('Original source is preserved'), 'Unsupported outer templates retain their original source explicitly');
+    const boundSource = '<card>{#each ["One","Two"] as item}<text>{item}</text>{/each}<Link url={turn123view0.url.uri}>Original announcement</Link><Link url={turn999view0.url.uri}>Missing source</Link></card>\n\n[Reference]({turn123view0.url.uri}) and [Missing reference]({turn999view0.url.uri})';
+    const boundConversation = makeConversation(boundSource);
+    boundConversation.mapping.answer.message.metadata = {modelDataBindings:{turn123view0:{url:{uri:'https://example.com/announcement'}}}};
+    const boundTurn = CGX.buildTurns(boundConversation, CGX.createContext(), null, {})[0];
+    const boundDoc = parse(boundTurn.html.join(''));
+    assert(boundDoc.querySelector('a')?.getAttribute('href') === 'https://example.com/announcement' && boundDoc.querySelector('a').textContent === 'Original announcement', 'Paired data-bound links resolve exact URLs and retain their labels');
+    assert(boundDoc.body.textContent.includes('Missing source (link unavailable)') && !boundDoc.body.textContent.includes('Original source is preserved') && !boundDoc.body.textContent.includes('turn999view0'), 'Missing link bindings preserve labels without guessing a URL or blocking loops');
+    assert(boundDoc.querySelectorAll('a[href="https://example.com/announcement"]').length === 2 && boundDoc.body.textContent.includes('Missing reference (link unavailable)'), 'Markdown link bindings resolve or retain their labels without broken placeholder URLs');
     const literal = '```text\n<card>{#each [{x:1}] as n}{n.x}{/each}</card>\n```\n\nUse `{state.connected}` literally.';
     assert(CGXRich.expand(literal).source === literal && !CGXRich.expand(literal).unsupported, 'Code fences and inline code stay literal during template evaluation');
     assert(CGXRich.expand('Keep this literal brace { without a closing one.').source.includes('{'), 'Ordinary prose with literal braces is not treated as a template');
@@ -105,6 +127,15 @@
     const grid = layoutDoc.querySelector('div[style*="grid-template-columns:repeat(3,minmax(0,1fr))"]');
     assert(grid?.children.length === 3 && grid.querySelector('div[style*="align-items:center"]')?.textContent === 'Source', 'Grids keep three tracks, correct child order, and centered box contents');
     assert(grid.querySelectorAll('svg[aria-hidden="true"]').length === 3 && !layoutResult.html.includes('[server]'), 'Known component icons render as decorative shapes in HTML');
+    const iconLayout = render('<row><box size="40px"><icon name="network" size="xl"/></box><box flex={1}><text>Network option</text></box></row><row><box size="40px"><icon name="unrecognized-very-long-icon-name"/></box><box flex={1}><text>Other option</text></box></row>');
+    const iconDoc = parse(iconLayout.html), networkIcon = iconDoc.querySelector('svg');
+    assert(networkIcon?.querySelectorAll('rect').length === 3 && !iconDoc.body.textContent.includes('[network]'), 'Network icon renders as a bounded vector graphic');
+    assert(iconDoc.querySelector('[role="img"][aria-label="unrecognized-very-long-icon-name"]')?.textContent === '◇' && iconLayout.md.includes('[unrecognized-very-long-icon-name]'), 'Unknown icons use a compact accessible HTML fallback and retain their name in Markdown');
+    const favicon = render('<box><row><favicon url="https://example.com" size="24px"/><text>[Article](https://example.com/post)</text></row><favicon url="javascript:alert(1)" size="999px"/></box>');
+    const faviconDoc = parse(favicon.html), sites = faviconDoc.querySelectorAll('[role="img"]');
+    assert(sites.length === 2 && sites[0].getAttribute('aria-label') === 'Website: example.com' && sites[0].querySelector('svg').getAttribute('width') === '24' && sites[1].querySelector('svg').getAttribute('width') === '64', 'Favicon components use local bounded symbols without loading arbitrary URLs');
+    assert(faviconDoc.querySelector('a[href="https://example.com/post"]') && !favicon.html.includes('<favicon') && !favicon.md.includes('<favicon') && favicon.md.includes('Article'), 'Site links survive and favicon markup does not leak into HTML or Markdown');
+    assert(render('```xml\n<favicon url="https://example.com"/>\n```').html.includes('&lt;favicon'), 'Favicon examples in code remain literal');
     assert(!layoutResult.md.includes('<grid') && ['Source','Transfer','Destination'].every((value) => layoutResult.md.includes(value)), 'Pure Markdown retains each grid item without component syntax');
 
     const routes = '<box border><table><table-row><table-cell width="37%">**Destination**</table-cell><table-cell>**Next hop**</table-cell></table-row><table-row><table-cell><text>`192.0.2.0/24`</text></table-cell><table-cell>Primary | backup</table-cell></table-row></table><caption>Saved routes</caption></box>';
@@ -114,6 +145,13 @@
     assert(routeTable.closest('.rich-box').querySelector('p')?.textContent === 'Saved routes' && routesResult.md.includes('Primary \\| backup'), 'Table wrappers keep the following caption inside the box and escape Markdown cell pipes');
     const log = render('<table><table-row><table-cell>**Ready**</table-cell><table-cell>Begin recovery</table-cell></table-row><table-row><table-cell>**Done**</table-cell><table-cell>Check traffic</table-cell></table-row></table>');
     assert(!parse(log.html).querySelector('thead') && parse(log.html).querySelectorAll('tbody tr').length === 2 && log.md.includes('| **Ready** | Begin recovery |'), 'Headerless component tables retain every data row');
+    const mixedTable = 'Before\n\n| Capability | Supported |\n|---|---|\n| Alpha | <text color="success">Yes</text> |\n| Beta | <text color="danger">No</text> |\n\nAfter';
+    const mixedTableResult = render(mixedTable), mixedTableDoc = parse(mixedTableResult.html);
+    const mixedTableRows = mixedTableDoc.querySelectorAll('table tbody tr');
+    assert(mixedTableRows.length === 2 && mixedTableRows[0].cells[1].querySelector('span[style*="color:#16a34a"]')?.textContent === 'Yes' && mixedTableRows[1].cells[1].querySelector('span[style*="color:#dc2626"]')?.textContent === 'No', 'Markdown table rows retain inline component colors and cell alignment');
+    assert(mixedTableResult.md.includes('| Alpha | Yes |') && !mixedTableResult.md.includes('<text') && parse(marked.parse(mixedTableResult.md)).querySelectorAll('table tbody tr').length === 2, 'Pure Markdown keeps styled component values in a valid table');
+    const styledTable = render(mixedTable, {mdHtml:true});
+    assert(styledTable.md.includes('<span style="color:#16a34a">Yes</span>') && parse(marked.parse(styledTable.md)).querySelectorAll('table tbody tr').length === 2, 'HTML-enabled Markdown retains table colors without breaking table syntax');
 
     const statesSource = '## Before the selector\n\n{@body const [stage,setStage] = DIL.useState("test")}\n{@body const steps = {test:["Fence the source"],recover:["Bring up the gateway"]}}\n<box border><segmented-control value={stage} onChange={setStage} options={[{label:"Test",value:"test"},{label:"Recover",value:"recover"}]}/><title>{stage}</title>{#each steps[stage] as step}<row><icon name="check-circle-2"/><text>{step}</text></row>{/each}</box>\n\n## After the selector';
     const stateResult = render(statesSource), stateDoc = parse(stateResult.html);

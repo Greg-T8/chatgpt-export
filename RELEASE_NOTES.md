@@ -1,5 +1,25 @@
 # Release notes
 
+## 0.6.67 (2026-12-03)
+
+### Fixed
+
+- Keep Markdown tables intact when cells contain styled text components. Preserve status colors in HTML and HTML-enabled Markdown.
+- Resolve supported source link bindings when an exact URL is available. Preserve the label and mark the link unavailable when it cannot be resolved uniquely.
+- Render column and badge components, filled check icons, and network icons. Unknown icons use a compact fallback in HTML.
+- Render favicon components as neutral local site symbols. Preserve their adjacent source links without guessing an icon URL.
+- Make explicit, safe HTTP and HTTPS Markdown links clickable in user messages while retaining other user text as literal content.
+
+### Validation
+
+- Browser regression checks passed: 68 rich-content checks and 67 SVG checks.
+- Local replays of supplied conversations verified the affected tables, links, icons, and diagrams. A live export with version 0.6.67 remains unverified.
+
+### Limitations
+
+- Site symbols are generic, not branded favicons. An unresolved source binding retains its label but has no link.
+- The separate HTTP 403 failures for document page-image downloads remain unresolved.
+
 ## 0.6.66 (2026-12-02)
 
 ### Changed

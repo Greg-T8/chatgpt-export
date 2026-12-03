@@ -4,6 +4,8 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-03
 // Revision History:
+//   2026-12-03 - Render safe Markdown links in otherwise literal user messages.
+//   2026-12-03 - Resolve paired source links without guessing missing bindings.
 //   2026-12-03 - Prefer readable citation titles with safe fallbacks.
 //   2026-12-02 - Style component boxes and preserve native component table wrappers.
 //   2026-12-02 - Share document template and component parsing across formats.
@@ -458,7 +460,7 @@
     if (Array.isArray(value)) {
       for (const child of value) linksInData(child, out, depth + 1);
     } else if (typeof value === "object") {
-      const url = value.url || value.link || value.href || value.canonical_url;
+      const url = (typeof value.url === 'object' ? value.url?.uri : value.url) || value.link || value.href || value.canonical_url;
       if (typeof url === "string" && /^https?:\/\//i.test(url) && isArchiveSafeUrl(url)) {
         out.push({ url: cleanUrl(url), title: value.title || value.name || "", label: value.attribution || value.label || hostOf(url) || value.title || "source" });
       } else {
@@ -468,7 +470,7 @@
     return out;
   }
 
-  function citationLinksFromData(ids, data) {
+  function citationLinksFromData(ids, data, exactKey = false) {
     const wanted = Array.isArray(ids) ? ids.map(String) : [];
     const found = [];
     const seen = new Set();
@@ -483,7 +485,7 @@
       }
       if (typeof value !== "object") return;
       const directValues = Object.values(value).filter((child) => typeof child === "string");
-      if (wanted.some((id) => key === id || key.includes(id) || directValues.includes(id))) {
+      if (wanted.some((id) => key === id || (!exactKey && key.includes(id)) || directValues.includes(id))) {
         add(linksInData(value));
         return;
       }
@@ -522,6 +524,20 @@
   // against the same references used by the legacy renderer.
   function preprocessSourceComponents(text, refs = [], extraData = null) {
     return String(text || "")
+      .replace(/\[([^\]\n]+)\]\(\s*\{\s*([A-Za-z_$][\w$]*)\.url\.uri\s*\}\s*\)/g, (_match, label, binding) => {
+        // Resolve Markdown reference bindings by exact identifier, or retain the label.
+        const links = citationLinksFromData([binding], {refs,extraData}, true);
+        return links.length === 1 ? `[${label}](${mdUrl(links[0].url)})` : `${label} (link unavailable)`;
+      })
+      .replace(/<Link\b([^>]*)>([\s\S]*?)<\/Link\s*>/gi, (_match, attrs, body) => {
+        // Resolve a binding only when its exact identifier maps to one safe URL.
+        const binding = attrs.match(/\b(?:url|href)\s*=\s*\{\s*([A-Za-z_$][\w$]*)\.url\.uri\s*\}/i)?.[1];
+        const literal = attrs.match(/\b(?:url|href)\s*=\s*["']([^"']*)["']/i)?.[1] || '';
+        const links = binding ? citationLinksFromData([binding], {refs,extraData}, true) : [];
+        const url = binding ? links.length === 1 ? links[0].url : '' : literal;
+        const label = body.trim() || 'Link';
+        return /^https?:\/\//i.test(url) && isArchiveSafeUrl(url) ? `[${label}](${mdUrl(cleanUrl(url))})` : `${label} (link unavailable)`;
+      })
       .replace(/<Link\b([^>]*)\/?\s*>/gi, (_match, attrs) => {
         const read = (name) => attrs.match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']*)["']`, "i"))?.[1] || "";
         const url = read("url") || read("href");
@@ -776,10 +792,17 @@
     const addText = (text) => {
       if (!text || !text.trim()) return;
       if (role === "user") {
-        // ChatGPT displays user messages as-is, without Markdown interpretation.
+        // Keep user text literal while rendering explicit safe Markdown links.
         const t = clean(text).trim();
+        const link = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/gi;
+        let html = '', end = 0;
+        for (const match of t.matchAll(link)) {
+          html += esc(t.slice(end, match.index));
+          html += isArchiveSafeUrl(match[2]) ? `<a href="${esc(match[2])}">${esc(match[1])}</a>` : esc(match[0]);
+          end = match.index + match[0].length;
+        }
         mdParts.push(t);
-        htmlParts.push(`<div class="plain">${esc(t)}</div>`);
+        htmlParts.push(`<div class="plain">${html}${esc(t.slice(end))}</div>`);
       } else {
         // DIL citations may be bound outside metadata.content_references.
         // Pass the full message so the renderer can resolve IDs from any

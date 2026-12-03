@@ -164,7 +164,9 @@ Private reasoning and hidden internal tool calls are not exported: only content 
 
 ## Version
 
-Current version: **0.6.66**
+Current version: **0.6.67**
+
+Version **0.6.67** fixes styled text in Markdown tables, resolves supported source link bindings, and renders columns, badges, and additional icons. Site favicon components use a neutral local symbol. See the [release notes](RELEASE_NOTES.md) for validation and limitations.
 
 Version **0.6.66** uses shared parsers for document templates, components, and SVG source. It preserves XML-style writing blocks, expands loops around cards and diagrams, and supports conditional branches and labels. Cards, palette rows, and all generated diagram states retain their structure. Unsupported outer templates preserve their original source explicitly. See the [release notes](RELEASE_NOTES.md) and [browser regression checks](tests/README.md).
 
