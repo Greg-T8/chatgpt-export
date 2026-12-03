@@ -2,8 +2,9 @@
 // Description   : Check diagram rendering, capture, rasterization, and isolation.
 // Context       : ChatGPT Markdown Export browser regression fixtures.
 // Author        : Greg Tate & coding agent
-// Last Modified : 2026-12-02
+// Last Modified : 2026-12-03
 // Revision History:
+//   2026-12-03 - Verify readable citation titles and safe fallbacks.
 //   2026-12-02 - Cover nested legend rows and quoted citation titles.
 //   2026-12-02 - Check legends in SVG, PNG, Markdown, and native captures.
 //   2026-12-02 - Verify bounded source templates and supplied HCX diagrams.
@@ -196,15 +197,27 @@
     assert(nativeLegend.metadata.cgx_dom_diagrams[0].svg.includes('cgx-diagram-legend') && !!nativeLegend.metadata.cgx_dom_diagrams[0].png, 'Browser SVG captures also include their adjacent legend before PNG generation');
     fixture.innerHTML = '';
 
-    // An error quoted in an article title is citation metadata, not an exporter failure.
+    // Preserve actual article titles, including error text, without interpreting their Markdown punctuation.
     const articleTitle = 'HCX - Creating new Network Extension with MON enabled fails with error "JSONObject["tier0_path"] not found."';
     const articleUrl = 'https://knowledge.broadcom.com/external/article/385822/hcx-creating-new-network-extension-with.html';
     const citation = render('Broadcom confirms the requirement. <Cite refs={["article"]}/>', {content_references:[{ref_id:'article',url:articleUrl,title:articleTitle,attribution:'Support Portal'}]});
     const citationDoc = new DOMParser().parseFromString(citation.html, 'text/html');
-    assert(citationDoc.querySelector('a').textContent === 'Support Portal' && !citationDoc.body.textContent.includes('JSONObject'), 'Citation body text uses the source attribution instead of an error-shaped article title');
+    assert(citationDoc.querySelector('a').textContent === articleTitle, 'Citation body text displays the actual article title, including quoted error text');
     assert(citationDoc.querySelector('a').getAttribute('title') === articleTitle && citationDoc.querySelector('a').getAttribute('href') === articleUrl, 'The complete quoted article title and original link remain available');
-    assert(citation.md.includes('[Support Portal]') && citation.md.includes('tier0_path'), 'Markdown keeps the concise citation label and full title metadata');
+    const markdownCitation = new DOMParser().parseFromString(marked.parse(citation.md), 'text/html');
+    assert(markdownCitation.querySelector('a').textContent === articleTitle && markdownCitation.querySelector('a').getAttribute('href') === articleUrl, 'Markdown renders punctuation in the title as literal link text and keeps the URL');
     assert(new DOMParser().parseFromString(render('The service returned JSONObject["tier0_path"] not found.').html, 'text/html').body.textContent.includes('JSONObject'), 'Actual error text in conversation prose is preserved');
+
+    // Cover special characters, missing titles, corrupted titles, and legacy reference markers.
+    const specialTitle = 'A [guide] to *HCX* & <VMs> — café';
+    const special = render('<Cite refs={["special"]}/>', {content_references:[{ref_id:'special',url:'https://example.com/guide',title:specialTitle}]});
+    assert(new DOMParser().parseFromString(special.html, 'text/html').querySelector('a').textContent === specialTitle && new DOMParser().parseFromString(marked.parse(special.md), 'text/html').querySelector('a').textContent === specialTitle, 'HTML and Markdown preserve Unicode and literal title punctuation');
+    const fallback = render('<Cite refs={["missing"]}/> <Cite refs={["bad"]}/> <Cite refs={["url-only-ref"]}/>', {content_references:[{ref_id:'missing',url:'https://example.org/a',attribution:'Example source'},{ref_id:'bad',url:'https://example.net/b',title:'Broken\uFFFD title'},{ref_id:'url-only-ref',url:'https://example.com/c',title:'https://example.com/c'}]});
+    const fallbackLabels = [...new DOMParser().parseFromString(fallback.html, 'text/html').querySelectorAll('a')].map((anchor) => anchor.textContent);
+    assert(JSON.stringify(fallbackLabels) === JSON.stringify(['Example source','example.net','example.com']), 'Missing, corrupted, and URL-only titles fall back to attribution or domain');
+    const marker = '\uE200cite\uE202legacy\uE201';
+    const legacy = render(`Evidence ${marker}`, {content_references:[{matched_text:marker,items:[{url:'https://example.com/legacy',title:specialTitle,attribution:'Example'}]}]});
+    assert(new DOMParser().parseFromString(legacy.html, 'text/html').querySelector('a').textContent === specialTitle && new DOMParser().parseFromString(marked.parse(legacy.md), 'text/html').querySelector('a').textContent === specialTitle, 'Legacy citations use the same title-first rule in HTML and Markdown');
 
     // Optional local fixtures contain only the user's exact SVG source, never the full conversation.
     let supplied = null;
