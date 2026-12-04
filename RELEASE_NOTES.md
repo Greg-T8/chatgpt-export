@@ -1,5 +1,16 @@
 # Release notes
 
+## 0.6.71 (2026-12-04)
+
+### Changed
+
+- Convert paired `CodeBlock` components to fenced code blocks.
+- Render supported object-backed checklists as static snapshots.
+
+### Validation
+
+- A focused parser check passed for the reported checklist pattern. Browser regression checks and a live export remain unverified.
+
 ## 0.6.70 (2026-12-04)
 
 ### Added
