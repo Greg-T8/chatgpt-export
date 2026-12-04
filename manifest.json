@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "ChatGPT Markdown Export",
   "version": "0.6.69",
-  "description": "Export ChatGPT conversations to Markdown, HTML, JEX, or ZIP, with images, files, and sources.",
+  "description": "Export ChatGPT conversations to Markdown, HTML, Word, JEX, or ZIP, with images, files, and sources.",
   "homepage_url": "https://github.com/thekester/chatgpt-export",
   "icons": {
     "16": "icons/icon-16.png",
@@ -44,6 +44,7 @@
         "src/zip.js",
         "src/rich-content.js",
         "src/render.js",
+        "src/word.js",
         "src/content.js",
         "src/picker.js"
       ],

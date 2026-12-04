@@ -1,10 +1,15 @@
-// ChatGPT Export - in-page conversation picker.
-// A large modal rendered inside the ChatGPT tab (in a shadow root, so the
-// page styles cannot leak in). It talks to content.js through CGX_core.
+// ---------------------------------------------------------------------------
+// Description   : Manage the in-page conversation picker and batch actions.
+// Context       : ChatGPT Markdown Export extension.
+// Author        : Greg Tate & coding agent
+// Last Modified : 2026-12-04
+// Revision History:
+//   2026-12-04 - Offer Word in the conversation picker.
+// ---------------------------------------------------------------------------
 (() => {
   if (globalThis.CGX_openPicker) return;
 
-  const FORMAT_LABELS = { both: "Markdown + HTML", md: "Markdown", html: "HTML", jex: "Joplin (.jex)" };
+  const FORMAT_LABELS = { both: "Markdown + HTML", md: "Markdown", html: "HTML", docx: "Word (.docx)", jex: "Joplin (.jex)" };
   const PERIODS = [["any", "Any time"], ["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 3 months"], ["365", "Last 12 months"], ["custom", "Custom dates…"]];
   const PLACES = [["all", "All locations"], ["active", "Chats"], ["pinned", "Pinned chats"], ["project", "Projects"], ["archived", "Archived"], ["shared", "Shared"]];
   const SORTS = [["recent", "Newest first"], ["oldest", "Oldest first"], ["title-asc", "Title A-Z"], ["title-desc", "Title Z-A"]];
@@ -671,7 +676,7 @@ input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(-
   // ---------- Actions ----------
 
   function exportOptions() {
-    return formats[format] || { format, md: format !== "html", html: format === "html" || format === "both" };
+    return formats[format] || { format, md: format !== "html" && format !== "docx", html: format === "html" || format === "both" };
   }
 
   // Deletion is always a separate, explicit decision:

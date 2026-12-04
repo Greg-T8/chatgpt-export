@@ -4,6 +4,7 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-04
 // Revision History:
+//   2026-12-04 - Export Word transcripts through current, history, and picker flows.
 //   2026-12-04 - Include diagnostics in successful export responses.
 //   2026-12-03 - Report categorized rich rendering failures without source data.
 //   2026-12-02 - Expand document templates before preparing diagram assets.
@@ -96,7 +97,7 @@
     diagnosticEvents.length=0;
     richIssueSummary.clear();
     diag('export.start',{kind, options:opts ? {
-      format:opts.format||null, md:!!opts.md, html:!!opts.html, images:!!opts.images, files:!!opts.files, json:!!opts.json,
+      format:opts.format||null, md:!!opts.md, html:!!opts.html, word:opts.format==='docx', images:!!opts.images, files:!!opts.files, json:!!opts.json,
       thinking:!!opts.thinking, embeddedMd:!!opts.embeddedMd, modernEmbeddedMd:!!opts.modernEmbeddedMd, branches:!!opts.branches,
       incremental:!!opts.incremental, checksums:!!opts.checksums, partSizeMB:opts.partSizeMB
     }:null});
@@ -430,12 +431,25 @@
     return {map,files,failed};
   }
 
-  const fill=(text,map)=>text.replace(/CGX(?:IMG|FILE)\d+Z/g,ph=>map.get(ph)||'#');
+  const fill=(text,map,escapeTarget=(target)=>target)=>text.replace(/CGX(?:IMG|FILE)\d+Z/g,ph=>escapeTarget(map.get(ph)||'#'));
+
+  // Escape Word's intermediate HTML attributes without changing their targets.
+  const escapeHtmlTarget=(target)=>target.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 
   async function localizeEmbeddedImages(documents, prefix, enabled, accountId, onProgress=null) {
     if (!enabled) return {documents,files:[],failed:0};
     const urls=new Set();
     for (const d of documents) {
+      if (/\.docx$/i.test(d.name)) {
+        // Only collect image URLs, leaving source text and hyperlinks intact.
+        for (const turn of d.content.turns) {
+          for (const image of CGXWord.readTurn(turn.html).querySelectorAll('img[src]')) {
+            const url=image.getAttribute('src');
+            if (/^https?:/i.test(url) && CGX.isArchiveSafeUrl(url)) urls.add(url);
+          }
+        }
+        continue;
+      }
       if (/\.html$/i.test(d.name) && typeof DOMParser !== 'undefined') {
         try {
           const doc = new DOMParser().parseFromString(d.content, 'text/html');
@@ -456,7 +470,10 @@
       } catch(e) { checkCancelled(); failed++; }
       if(onProgress) onProgress(repl.size+failed,urls.size);
     }
-    return {documents:documents.map(d=>({...d,content:[...repl].reduce((s,[a,b])=>s.split(a).join(b),d.content)})),files,failed};
+    return {
+      documents:documents.map(d=>/\.docx$/i.test(d.name) ? d : ({...d,content:[...repl].reduce((s,[a,b])=>s.split(a).join(b),d.content)})),
+      imageSources:repl, files, failed
+    };
   }
 
   const plainSearch = (turns) => turns.map(t => t.md.join('\n')).join('\n').replace(/[`*_>#\[\]()|]/g,' ').replace(/\s+/g,' ').trim();
@@ -474,9 +491,47 @@
       project_id:source.projectId||null, project_title:source.projectTitle||null,
       archived:!!source.archived, shared:!!source.shared, share_id:source.shareId||null,
       workspace_id:source.accountId||null,
-      export_formats:{markdown:!!opts.md,html:!!opts.html,embedded_markdown:!!opts.embeddedMd,raw_json:!!opts.json,thinking_summaries:!!opts.thinking},
+      export_formats:{markdown:!!opts.md,html:!!opts.html,word:opts.format==='docx',embedded_markdown:!!opts.embeddedMd,raw_json:!!opts.json,thinking_summaries:!!opts.thinking},
       capability_snapshot: capabilitySnapshot()
     };
+  }
+
+  // Match the dumpme naming convention while keeping filenames portable.
+  function wordDocumentName(title, date) {
+    const safeTitle=cleanFilename(title,'Untitled').toWellFormed().replace(/[. ]+$/g,'') || 'Untitled';
+    return `${date} - ${safeTitle}.docx`;
+  }
+
+  // Keep turn boundaries outside transcript HTML so source tags cannot change them.
+  function wordSource(conv, turns, targets) {
+    return {
+      title:conv.title||'Untitled',
+      turns:turns.map(turn=>({
+        role:turn.role, label:CGX.roleLabels[turn.role]||CGX.roleLabels.assistant,
+        html:fill(turn.html.join('\n'),targets,escapeHtmlTarget)
+      }))
+    };
+  }
+
+  async function buildWordFiles(docs, assets, prefix, options) {
+    let imageFailures=0;
+    const files=[];
+    for (const doc of docs) {
+      checkCancelled();
+      try {
+        const {blob,imageFailures:missing}=await CGXWord.build(doc.content,assets,{
+          ...options, branch:doc.name.startsWith(`${prefix}branches/`), checkCancelled
+        });
+        imageFailures+=missing;
+        files.push({name:doc.name,content:new Uint8Array(await blob.arrayBuffer()),mime:CGXWord.mime});
+      } catch (error) {
+        checkCancelled();
+        const failure=new Error(`Could not create the Word transcript: ${error.message}`);
+        failure.name='WordExportError';
+        throw failure;
+      }
+    }
+    return {files,imageFailures};
   }
 
   async function exportConversation(convId, opts, prefix, source={}, convOverride=null, onProgress=null) {
@@ -514,24 +569,47 @@
     const allMap=new Map([...imgs.map,...atts.map]);
     report(72,'Rendering conversation…');
     const base=CGX.safeName(conv); let docs=[];
-    // In a history export, keep the main document next to its metadata and
-    // give it the same basename as the conversation folder.
+    const word=opts.format==='docx';
+    const date=word ? new Intl.DateTimeFormat('sv-SE',{year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()) : null;
+    // In history ZIPs, keep the main document beside its metadata.
     const folderName = prefix ? prefix.replace(/\/+$/,'').split('/').pop() : base;
     const mainName = folderName || base;
+    const wordName=word ? wordDocumentName(conv.title,date) : null;
     if(opts.md||opts.embeddedMd) docs.push({name:`${prefix}${mainName}.md`,content:CGX.sanitizeMarkdownLinks(fill(CGX.toMarkdown(conv,currentTurns,opts),allMap))});
     if(opts.html) docs.push({name:`${prefix}${mainName}.html`,content:fill(CGX.toHtml(conv,currentTurns),allMap)});
+    if(word) docs.push({name:prefix+wordName,content:wordSource(conv,currentTurns,allMap)});
     for (const b of branchData) {
       checkCancelled();
       const stem=`branches/branch-${String(b.n).padStart(3,'0')}-${String(b.nodeId).slice(0,8)}`;
       if(opts.md||opts.embeddedMd) docs.push({name:`${prefix}${stem}.md`,content:CGX.sanitizeMarkdownLinks(fill(CGX.toMarkdown({...conv,title:`${conv.title||'Untitled'} - branch ${b.n}`},b.turns,opts),allMap))});
       if(opts.html) docs.push({name:`${prefix}${stem}.html`,content:fill(CGX.toHtml({...conv,title:`${conv.title||'Untitled'} - branch ${b.n}`},b.turns),allMap)});
+      if(word) {
+        const branch={...conv,title:`${conv.title||'Untitled'} - branch ${b.n}`};
+        const name=wordDocumentName(`Branch ${b.n} - ${conv.title||'Untitled'}`,date);
+        docs.push({name:`${prefix}branches/${name}`,content:wordSource(branch,b.turns,allMap)});
+      }
     }
     report(78,'Localizing embedded images…');
     const localized=await localizeEmbeddedImages(docs,prefix,opts.images||opts.embeddedMd,accountId,(done,total)=>{
       report(78+Math.round(10*done/Math.max(total,1)),`Localizing embedded images (${done}/${total})…`);
     }); docs=localized.documents;
-    report(89,'Finalizing documents…');
-    const assetFiles=[...imgs.files,...atts.files,...localized.files];
+    report(89,word?'Building Word transcripts…':'Finalizing documents…');
+    let assetFiles=[...imgs.files,...atts.files,...localized.files];
+    let imageFailures=imgs.failed+localized.failed;
+    if(word){
+      // Embed collected images; carry only attachments outside the Word document.
+      const assets=new Map(assetFiles.map(file=>[file.name.slice(prefix.length),file]));
+      for (const [url,path] of localized.imageSources || []) assets.set(url,assets.get(path));
+      const sourceUrl=source.shareId
+        ? `https://chatgpt.com/share/${encodeURIComponent(source.shareId)}`
+        : `https://chatgpt.com/c/${encodeURIComponent(conv.conversation_id)}`;
+      const built=await buildWordFiles(docs,assets,prefix,{
+        date, sourceUrl, embedImages:opts.images, sourceFallback:source.domFallback
+      });
+      docs=built.files;
+      imageFailures=built.imageFailures;
+      assetFiles=atts.files;
+    }
     if(opts.embeddedMd){
       const embedded=[];
       for(const d of docs){
@@ -547,7 +625,7 @@
     files.push({name:`${prefix}${prefix?'metadata':base+'.metadata'}.json`,content:JSON.stringify(conversationMetadata(conv,currentTurns,source,leaves.length||1,opts),null,2)});
     report(94,'Conversation prepared.');
     checkCancelled();
-    return {conv,base,mainName,files,imageFailures:imgs.failed+localized.failed,fileFailures:atts.failed, turns:currentTurns, branchCount:leaves.length||1};
+    return {conv,base,mainName,wordName,files,imageFailures,fileFailures:atts.failed,turns:currentTurns,branchCount:leaves.length||1};
   }
 
   function download(filename,blob){
@@ -1127,6 +1205,7 @@
     let accountId=null; try { const session=await getSession(); accountId=(session.account&&session.account.id)||cookieAccountId()||null; } catch(e) { setCapability('session_api','unavailable',e.message); }
     progressPercent(4,'Session ready.');
     let r;
+    let sourceFallback=false;
     try {
       if(target.type==='share'){
         const data=await apiGet(`/backend-api/share/${encodeURIComponent(target.id)}`,accountId);
@@ -1149,14 +1228,25 @@
       setCapability('conversation_api','available');
     } catch (e) {
       checkCancelled();
+      if(e.name==='WordExportError') throw e;
       diag('conversation-api.fallback',{error:e});
       setCapability('conversation_api','unavailable',e.message);
       const conv=conversationFromDom(target.id);
-      r=await exportConversation(conv.conversation_id,opts,'',{accountId,shared:target.type==='share',shareId:target.type==='share'?target.id:null},conv,(p,label)=>progressPercent(5+p*0.9,label));
+      sourceFallback=true;
+      r=await exportConversation(conv.conversation_id,opts,'',{accountId,shared:target.type==='share',shareId:target.type==='share'?target.id:null,domFallback:true},conv,(p,label)=>progressPercent(5+p*0.9,label));
     }
     if(r.imageFailures||r.fileFailures||richIssueSummary.size){
       diag('export.partial',{imageFailures:r.imageFailures,fileFailures:r.fileFailures});
       r.files.push({name:'_diagnostic.log',content:diagnosticLog({result:{image_failures:r.imageFailures,file_failures:r.fileFailures}})});
+    }
+    if(r.wordName && !opts.json && !r.files.some(file=>/^(?:files|branches)\//.test(file.name))){
+      // Download a standalone document when there are no companion files.
+      const word=r.files.find(file=>file.name===r.wordName);
+      progressPercent(98,'Preparing Word download…');
+      checkCancelled();
+      download(r.wordName,new Blob([word.content],{type:word.mime}));
+      progressPercent(100,'Export ready.');
+      return {count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,word:true,sourceFallback};
     }
     const embeddedOnly = opts.embeddedMd && !opts.modernEmbeddedMd && opts.md && !opts.html && !opts.images && !opts.files && !opts.json && !opts.branches && !opts.incremental;
     if (embeddedOnly) {
@@ -1191,7 +1281,7 @@
     checkCancelled();
     download(`${r.base}.zip`,CGX_buildZip(r.files));
     progressPercent(100,'Export ready.');
-    return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1};
+    return{count:1,failed:0,imageFailures:r.imageFailures,fileFailures:r.fileFailures,parts:1,word:!!r.wordName,sourceFallback};
   }
 
   async function pagedOffset(pathBuilder, accountId,onPage=()=>{},maxItems=Infinity){
@@ -1515,7 +1605,7 @@
 
   async function finalizePart(files,index,meta,opts,partNo){
     checkCancelled();
-    if(opts.html&&index.length)files.push({name:'index.html',content:CGX.indexHtml(index)});
+    if((opts.html||opts.format==='docx')&&index.length)files.push({name:'index.html',content:CGX.indexHtml(index)});
     if(meta.projectsIndex&&meta.projectsIndex.length)files.push({name:'projects/project-index.json',content:JSON.stringify(meta.projectsIndex,null,2)});
     if(meta.errors&&meta.errors.length)files.push({name:'_erreurs.txt',content:meta.errors.join('\n')+'\n'});
     if((meta.errors&&meta.errors.length)||meta.imageFailures||meta.fileFailures)files.push({name:'_diagnostic.log',content:diagnosticLog({result:{conversation_failures:(meta.errors||[]).length,image_failures:meta.imageFailures||0,file_failures:meta.fileFailures||0,part:partNo}})});
@@ -1528,8 +1618,10 @@
 
   async function exportAll(opts, preparedList=null){
     progressPercent(1,'Searching account history…');
-    const last=opts.incremental?await storageGet('cgx-last-full-export'):null;
-    const previousIndex=opts.incremental?((await storageGet('cgx-export-index'))||{}):{};
+    // Word history must not skip conversations exported only in the older formats.
+    const word=opts.format==='docx';
+    const indexKey=word?'cgx-word-export-index':'cgx-export-index';
+    const previousIndex=opts.incremental?((await storageGet(indexKey))||{}):{};
     const listed=preparedList||await listAll({...opts,since:null},label=>progressPercent(1,label));
     progressPercent(7,`Found ${listed.items.length} conversation${listed.items.length===1?'':'s'}.`);
     if(opts.format==='jex') return exportAllJex(opts,listed);
@@ -1570,7 +1662,9 @@
         const rBytes=r.files.reduce((n,f)=>n+sizeOf(f),0);
         if(files.length&&bytes+rBytes>maxBytes)await flush();
         files.push(...r.files);bytes+=rBytes;imageFailures+=r.imageFailures;fileFailures+=r.fileFailures;
-        index.push({title:r.conv.title||'Untitled',href:`${prefix}${r.mainName}.${opts.html?'html':'md'}`,date:CGX.formatDate(r.conv.update_time),project:item._cgxProjectTitle||'',archived:!!item._cgxArchived,shared:!!item._cgxShared,messages:r.turns.length,size:formatBytes(rBytes),search:plainSearch(r.turns)});
+        const entryName=r.wordName || `${r.mainName}.${opts.html?'html':'md'}`;
+        const href=r.wordName ? (prefix+entryName).toWellFormed().split('/').map(encodeURIComponent).join('/') : prefix+entryName;
+        index.push({title:r.conv.title||'Untitled',href,date:CGX.formatDate(r.conv.update_time),project:item._cgxProjectTitle||'',archived:!!item._cgxArchived,shared:!!item._cgxShared,messages:r.turns.length,size:formatBytes(rBytes),search:plainSearch(r.turns)});
         nextIndex[item._cgxIndexKey]={fingerprint:item._cgxFingerprint,updated_at:item.update_time||item.create_time||null,exported_at:new Date().toISOString()};
       }catch(e){checkCancelled();diag('conversation.error',{index:i+1,error:e});errors.push(`${item.title||id} : ${e.message}`);failedIds.push({id,accountId});}
       overall(100,'Done.');
@@ -1579,9 +1673,9 @@
     checkCancelled();
     progressPercent(100,'Finalizing archive…',items.length,items.length);await flush(true);
     progressPercent(100,'Saving export state…',items.length,items.length);
-    await storageSet({'cgx-export-index':nextIndex,'cgx-last-full-export':Date.now()});
+    await storageSet({[indexKey]:nextIndex,'cgx-last-full-export':Date.now()});
     progressPercent(100,'Export ready.',items.length,items.length);
-    return{count:items.length-totalErrors,failed:totalErrors,failedIds,imageFailures:totalImageFailures,fileFailures:totalFileFailures,parts,exportedItems:succeededItems(items,failedIds),projectDeletionCandidates:listed.projectDeletionCandidates||[]};
+    return{count:items.length-totalErrors,failed:totalErrors,failedIds,imageFailures:totalImageFailures,fileFailures:totalFileFailures,parts,word,exportedItems:succeededItems(items,failedIds),projectDeletionCandidates:listed.projectDeletionCandidates||[]};
   }
   function succeededItems(items,failedIds){
     const failed=new Set((failedIds||[]).map(f=>JSON.stringify([f.accountId||'',f.id||''])));
@@ -1707,6 +1801,7 @@
   }
   function defaultExportOptions(options={}){
     const opts={md:true,html:true,images:true,files:true,json:false,thinking:false,embeddedMd:false,modernEmbeddedMd:false,branches:false,checksums:true,incremental:false,partSizeMB:1024,...options};
+    if(opts.format==='docx') return {...opts,md:false,html:false,embeddedMd:false,modernEmbeddedMd:false};
     opts.modernEmbeddedMd=opts.format==='jex'||!!opts.modernEmbeddedMd;
     opts.jexRichHtml=!!opts.jexRichHtml && opts.format!=='jex';
     opts.jexCompactHtml=opts.format==='jex'||!!opts.jexCompactHtml;
@@ -1823,14 +1918,9 @@
     if(msg.type==='cgx-manager-run')return withBusyJob(sendResponse,'selected conversation actions',()=>managerRun(msg));
     if(msg.type!=='cgx-export-current'&&msg.type!=='cgx-export-all')return false;
     if(busy){sendResponse({ok:false,error:'An export is already running in this tab.',diagnostics:diagnosticSnapshot({error:{message:'Export already running.'}})});return false;}
-    const opts={md:true,html:true,images:true,files:true,json:false,thinking:false,embeddedMd:false,modernEmbeddedMd:false,branches:false,checksums:true,incremental:false,partSizeMB:1024,...(msg.options||{})};
-    opts.modernEmbeddedMd = opts.format === 'jex' || !!opts.modernEmbeddedMd;
-    opts.jexRichHtml = !!opts.jexRichHtml && opts.format !== 'jex';
-    opts.jexCompactHtml = opts.format === 'jex' || !!opts.jexCompactHtml;
-    opts.embeddedMd = !!(opts.embeddedMd || opts.modernEmbeddedMd);
-    if(opts.embeddedMd&&!opts.md) opts.md=true;
+    const opts=defaultExportOptions(msg.options||{});
     resetDiagnostics(msg.type,opts);
-    if(!opts.md&&!opts.html){sendResponse({ok:false,error:'Choisis au moins un format.',diagnostics:diagnosticSnapshot({error:{message:'No export format selected.'}})});return false;}
+    if(!opts.md&&!opts.html&&opts.format!=='docx'){sendResponse({ok:false,error:'Choisis au moins un format.',diagnostics:diagnosticSnapshot({error:{message:'No export format selected.'}})});return false;}
     busy=true;jobCancelled=false;jobAbortController=new AbortController();activityState=[];liveFailureDetails=[];lastProgressFailureCount=0;progressState={percent:0,label:'Starting export…',done:null,total:null,updatedAt:Date.now()};lastExportState=null;
     const job=msg.type==='cgx-export-current'?exportCurrent(opts):exportAll(opts);
     job.then(async r=>{

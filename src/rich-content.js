@@ -4,6 +4,7 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-04
 // Revision History:
+//   2026-12-04 - Preserve code tabs and readable icon labels in Word transcripts.
 //   2026-12-04 - Preserve inline components within Markdown table structure.
 //   2026-12-03 - Isolate rich rendering failures and preserve structured chart data.
 //   2026-12-03 - Render site favicon components as local neutral symbols.
@@ -840,9 +841,25 @@
     };
     const plain = (value, inline, target, componentIndent) => {
       const restored = literals.restore(value);
+      // Inline fragments keep their boundary spaces next to adjacent components.
+      if (inline) return target === 'md' ? restored : markdown.parseInline(restored);
       const text = componentIndent ? dedent(restored) : restored;
       if (target === 'md') return text;
-      return text.trim() ? inline ? markdown.parseInline(text.trim()) : markdown.parse(text) : '';
+      if (options.wordTranscript && text.includes('\t')) {
+        // Marked expands leading tabs before parsing fenced code. Shield tabs
+        // in literal fences without changing indentation elsewhere in Markdown.
+        let marker = 'CGXWORDTAB';
+        while (text.includes(marker)) marker += 'Z';
+        let source = text;
+        for (const {start, end} of codeRanges(text).reverse()) {
+          const literal = text.slice(start, end);
+          const line = literal.indexOf('\n');
+          if (line < 0) continue;
+          source = source.slice(0, start + line) + literal.slice(line).replace(/\t/g, marker) + source.slice(end);
+        }
+        return markdown.parse(source).split(marker).join('&#9;');
+      }
+      return text.trim() ? markdown.parse(text) : '';
     };
     const render = (node, inline = false, target = format, componentIndent = false) => {
       if (node.text !== undefined) return plain(node.text, inline, target, componentIndent);
@@ -896,6 +913,7 @@
         const name = attrs.name === 'check-circle-2' ? 'check-circle' : attrs.name;
         const glyphs = {x:'×',cross:'×',circle:'●',dot:'●','arrow-right':'→','arrow-down':'↓',check:'✓'};
         const [glyph, shape] = own(iconShapes, name) ? iconShapes[name] : [own(glyphs, name) ? glyphs[name] : `[${name || 'icon'}]`];
+        if (target === 'html' && options.wordTranscript) return escape(glyph);
         if (shape && target === 'html') return `<span style="${componentStyle(tag, attrs)};line-height:1"><svg aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${shape}</svg></span>`;
         if (target === 'html' && !own(glyphs, name)) {
           // Bound an unknown icon to one glyph while retaining its name for assistive technology.
@@ -914,6 +932,7 @@
         const requested = /^(\d{1,3})(?:px)?$/.exec(attrs.size || '');
         const size = requested ? Math.max(8, Math.min(64, Number(requested[1]))) : 16;
         const label = hostname ? `Website: ${hostname}` : 'Website';
+        if (options.wordTranscript) return `[${escape(label)}]`;
         return `<span role="img" aria-label="${escape(label)}" style="display:inline-flex;flex:0 0 ${size}px;line-height:1"><svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-3 3-3 15 0 18M12 3c3 3 3 15 0 18"/></svg></span>`;
       }
       if (tag === 'divider') return target === 'md' ? '\n\n---\n\n' : attrs.color === 'subtle' ? '<hr style="width:100%;margin:8px 0;border-color:#e5e7eb">' : '<hr>';

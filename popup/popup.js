@@ -4,6 +4,7 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-04
 // Revision History:
+//   2026-12-04 - Add Word export to the toolbar and conversation picker.
 //   2026-12-04 - Make diagnostics available after successful exports.
 //   2026-12-03 - Surface diagnostic logs for partial rich rendering.
 //   2026-12-02 - Load the shared rich-content parser before the renderer.
@@ -36,6 +37,9 @@ const btnLog = $("download-log");
 const btnFailures = $("download-failures");
 const help = $("help");
 const optImages = $("opt-images");
+const imagesLabel = $("images-label");
+const imagesHelp = $("images-help");
+const defaultImagesHelp = imagesHelp.dataset.help;
 const optJson = $("opt-json");
 const optThinking = $("opt-thinking");
 const optFiles = $("opt-files");
@@ -50,6 +54,7 @@ const FORMAT_HINTS = {
   md: "Markdown (.md) files with images and attachments.",
   html: "Standalone web pages (.html) you can open in any browser.",
   both: "Markdown and HTML side by side.",
+  docx: "Editable Word (.docx). Multiple conversations or companion files download as ZIP.",
   jex: "One .jex file to import into Joplin (File › Import › JEX)."
 };
 const formatInputs = [...document.querySelectorAll('input[name="format"]')];
@@ -183,7 +188,7 @@ function loadOptions() {
   try {
     saved = JSON.parse(localStorage.getItem("cgx-options") || "{}");
   } catch (_) {}
-  const format = ["md", "html", "both", "jex"].includes(saved.format) ? saved.format : "both";
+  const format = Object.hasOwn(FORMAT_HINTS, saved.format) ? saved.format : "both";
   formatInputs.forEach((el) => (el.checked = el.value === format));
   optImages.checked = saved.images ?? true;
   optJson.checked = saved.json ?? false;
@@ -217,9 +222,10 @@ function selectedFormat() {
 
 function currentOptions(f = selectedFormat()) {
   const jex = f === "jex";
-  const embeddedMd = !jex && mediaModeInputs.find((el) => el.checked)?.value === "embedded";
+  const word = f === "docx";
+  const embeddedMd = !jex && !word && mediaModeInputs.find((el) => el.checked)?.value === "embedded";
   return {
-    format: f, md: jex || f !== "html", html: !jex && f !== "md", images: jex || optImages.checked, files: jex || optFiles.checked, json: jex ? false : optJson.checked, thinking: optThinking.checked,
+    format: f, md: !word && f !== "html", html: !word && !jex && f !== "md", images: jex || optImages.checked, files: jex || optFiles.checked, json: jex ? false : optJson.checked, thinking: optThinking.checked,
     mdHtml: mdHtmlInputs.find((el) => el.checked)?.value !== "pure",
     embeddedMd, modernEmbeddedMd: jex, branches: jex ? false : optBranches.checked, incremental: jex ? false : optIncremental.checked, checksums: jex ? false : optChecksums.checked,
     partSizeMB: Math.max(100, Math.min(4096, Number(optPartSize.value) || 1024)),
@@ -231,8 +237,13 @@ function currentOptions(f = selectedFormat()) {
 function updateFormatUI() {
   const format = selectedFormat();
   const jex = format === "jex";
+  const word = format === "docx";
   document.querySelectorAll(".jex-hidden").forEach((el) => { el.hidden = jex; });
   document.querySelectorAll(".jex-only").forEach((el) => { el.hidden = !jex; });
+  $("markdown-options").hidden = word;
+  mediaModeInputs.forEach((input) => { input.closest("label").hidden = word || jex; });
+  imagesLabel.textContent = word ? "Embed images in Word" : "Save images in an images/ folder";
+  imagesHelp.dataset.help = word ? "Copies available conversation images into the Word document. If an image is unavailable, the transcript includes a note and a source link when available." : defaultImagesHelp;
   formatHint.textContent = FORMAT_HINTS[format] || "";
   optHistoryCount.disabled = !optLimit.checked;
   $("all-title").textContent = optLimit.checked
@@ -244,7 +255,8 @@ function updateFormatUI() {
 
 function saveOptions() {
   try {
-    localStorage.setItem("cgx-options", JSON.stringify(currentOptions()));
+    const embeddedMd = mediaModeInputs.find((el) => el.checked)?.value === "embedded";
+    localStorage.setItem("cgx-options", JSON.stringify({ ...currentOptions(), embeddedMd }));
   } catch (_) {}
   updateFormatUI();
   refreshButtons();
@@ -327,7 +339,7 @@ btnCancel.addEventListener("click", async () => {
 
 // Images outside chatgpt.com (web search, products) require access to all sites.
 async function checkPermission() {
-  const embedded = mediaModeInputs.find((el) => el.checked)?.value === "embedded";
+  const embedded = currentOptions().embeddedMd;
   const grantHint = $("grant-hint");
   if ((!optImages.checked && !optFiles.checked && !embedded && selectedFormat() !== "jex") || !api.permissions) {
     btnGrant.hidden = grantHint.hidden = true;
@@ -388,6 +400,7 @@ const CONTENT_SCRIPT_FILES = [
   "src/zip.js",
   "src/rich-content.js",
   "src/render.js",
+  "src/word.js",
   "src/content.js",
   "src/picker.js"
 ];
@@ -585,9 +598,10 @@ async function run(type, optionOverrides = {}) {
       : (r.joplin ? "Joplin JEX export ready. Import it with File > Import > JEX." : (r.count > 1 ? `${r.count} conversations exported.` : "Conversation exported."));
     if (r.failed) text += r.joplinHistory ? ` ${r.failed} failed; see the downloaded errors report and diagnostic log.` : ` ${r.failed} failed; see _erreurs.txt.`;
     updateFailureLog(r.failureDetails);
-    if (r.imageFailures) text += ` ${r.imageFailures} image(s) could not be downloaded; kept as remote links.`;
+    if (r.imageFailures) text += r.word ? ` ${r.imageFailures} image(s) could not be embedded; see notes in the transcript.` : ` ${r.imageFailures} image(s) could not be downloaded; kept as remote links.`;
     if (r.fileFailures) text += ` ${r.fileFailures} file(s) could not be downloaded.`;
     if (r.richFallbacks) text += " Some rich content could not be rendered.";
+    if (r.word && r.sourceFallback) text += " Only messages available on the open page were exported.";
     if (currentOptions().embeddedMd && !currentOptions().modernEmbeddedMd) text += " Self-contained MIME/Base64 Markdown included.";
     if (Array.isArray(r.autoDeleteResults)) {
       const deleted = r.autoDeleteResults.filter((entry) => entry.ok).length;
@@ -709,7 +723,7 @@ async function openPicker(review = false) {
   if (busy) return;
   try {
     if (!tabId && !(await resolveActiveTab())) { setStatus("Open chatgpt.com in this tab to export.", true); return; }
-    const formats = Object.fromEntries(["md", "html", "both", "jex"].map((f) => [f, { ...currentOptions(f), incremental: false }]));
+    const formats = Object.fromEntries(Object.keys(FORMAT_HINTS).map((f) => [f, { ...currentOptions(f), incremental: false }]));
     const r = await send({ type: "cgx-open-picker", formats, format: selectedFormat(), review });
     if (!r || !r.ok) throw new Error(r?.error || "Could not open the conversation picker.");
     window.close();

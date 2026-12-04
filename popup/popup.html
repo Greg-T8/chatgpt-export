@@ -51,7 +51,7 @@
     section.step { margin-bottom: 14px; }
     .hint { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
 
-    .formats { display: grid; grid-template-columns: repeat(4, 1fr); margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+    .formats { display: grid; grid-template-columns: repeat(5, 1fr); margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
     .formats label { display: flex; justify-content: center; padding: 7px 2px; border-left: 1px solid var(--line); font-size: 13px; cursor: pointer; }
     .formats label:first-child { border-left: 0; }
     .formats input { position: absolute; opacity: 0; pointer-events: none; }
@@ -156,6 +156,7 @@
       <label><input type="radio" name="format" value="md"> Markdown</label>
       <label><input type="radio" name="format" value="html"> HTML</label>
       <label><input type="radio" name="format" value="both"> Both</label>
+      <label><input type="radio" name="format" value="docx"> Word</label>
       <label><input type="radio" name="format" value="jex"> Joplin</label>
     </fieldset>
     <p id="format-hint" class="hint"></p>
@@ -175,7 +176,7 @@
       <label class="option jex-hidden"><input type="checkbox" id="opt-branches"><span>All branches and regenerations</span><button class="info" type="button" data-help="Includes alternative response branches and regenerations when ChatGPT exposes them." aria-label="What does All branches and regenerations do?">i</button></label>
       <label class="option jex-hidden"><input type="checkbox" id="opt-json"><span>Raw data (JSON)</span><button class="info" type="button" data-help="Adds the original conversation JSON to the export root. Useful for backups and future re-rendering." aria-label="What does Raw data do?">i</button></label>
     </div>
-    <div class="group">
+    <div id="markdown-options" class="group">
       <h3>Markdown flavor</h3>
       <label class="option"><input type="radio" name="md-html" value="html"><span>Markdown with HTML elements</span><button class="info" type="button" data-help="Renders each of your messages as a self-contained table block with a pale blue background and no borders, holding the whole message: sent images, attachments, pasted code and pasted tables included. A message with no sentence at all still gets a card: an image or attachment sent without a comment moves into it." aria-label="What is Markdown with HTML elements?">i</button></label>
       <label class="option"><input type="radio" name="md-html" value="pure"><span>Pure Markdown only</span><button class="info" type="button" data-help="Renders your question as one table cell; multi-line questions stay together with line breaks, and images, attachments, code and tables follow it. Editors that rewrite Markdown, such as Joplin's Rich Text editor, may escape raw HTML; use Pure Markdown there." aria-label="What is Pure Markdown?">i</button></label>
@@ -186,7 +187,7 @@
     <div class="group">
       <h3>Images &amp; files</h3>
       <p class="jex-note jex-only" hidden>Joplin exports always include images, attachments and generated files inside the .jex.</p>
-      <label class="option jex-hidden"><input type="checkbox" id="opt-images"><span>Save images in an images/ folder</span><button class="info" type="button" data-help="Downloads image assets into a separate images/ directory inside the export archive. It keeps Markdown links instead of embedding Base64 data." aria-label="What does Save images in a folder do?">i</button></label>
+      <label class="option jex-hidden"><input type="checkbox" id="opt-images"><span id="images-label">Save images in an images/ folder</span><button id="images-help" class="info" type="button" data-help="Downloads image assets into a separate images/ directory inside the export archive. It keeps Markdown links instead of embedding Base64 data." aria-label="What does the image option do?">i</button></label>
       <label class="option jex-hidden"><input type="checkbox" id="opt-files"><span>Save attachments and generated files in a files/ folder</span><button class="info" type="button" data-help="Downloads attachments and generated files into a separate files/ directory inside the export archive. It keeps Markdown links instead of embedding Base64 data." aria-label="What does Save attachments in a folder do?">i</button></label>
       <label class="option jex-hidden"><input type="radio" name="media-mode" value="links" checked><span>Keep images and files as links</span><button class="info" type="button" data-help="Keep images and files as links leaves remote URLs or saved relative files. Embed images and files (Base64) copies binary media into the Markdown itself. Normal web links, source citations, and text are never converted to Base64." aria-label="What is the image and file mode?">i</button></label>
       <label class="option jex-hidden"><input type="radio" name="media-mode" value="embedded"><span>Embed images and files (Base64)</span><button class="info" type="button" data-help="Copies binary media into the Markdown itself: one self-contained file, but much larger. Normal web links, source citations, and text are never converted to Base64." aria-label="What does Embed images and files do?">i</button></label>

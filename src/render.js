@@ -4,6 +4,7 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-03
 // Revision History:
+//   2026-12-04 - Request Word-specific rendering for code and inline icons.
 //   2026-12-03 - Keep successfully rendered blocks when rich content partially fails.
 //   2026-12-03 - Render safe Markdown links in otherwise literal user messages.
 //   2026-12-03 - Resolve paired source links without guessing missing bindings.
@@ -761,7 +762,7 @@
 
     md = CGXRich.renderComponents(md, 'md', {htmlAllowed:!!metadata?.mdHtml});
     md = sanitizeMarkdownLinks(clean(md)).replace(/^\n+|\n+$/g, '');
-    let html = CGXRich.renderComponents(sanitizeMarkdownLinks(clean(src)).replace(/ {2,}(CGXT\d+Z)/g, " $1").replace(/^\n+|\n+$/g, ''), "html");
+    let html = CGXRich.renderComponents(sanitizeMarkdownLinks(clean(src)).replace(/ {2,}(CGXT\d+Z)/g, " $1").replace(/^\n+|\n+$/g, ''), "html", {wordTranscript:metadata?.wordTranscript});
     for (const [t, h] of tokens) html = html.split(`<p>${t}</p>`).join(h).split(t).join(h);
     html = html.replace(/<table>[\s\S]*?<\/table>/g, (table) => `<div class="table-wrap">${table}</div>`);
     return { md, html };
@@ -795,7 +796,7 @@
       if (!text || !text.trim()) return;
       if (role === "user") {
         // Keep user text literal while rendering explicit safe Markdown links.
-        const t = clean(text).trim();
+        const t = options.format === "docx" ? clean(text) : clean(text).trim();
         const link = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/gi;
         let html = '', end = 0;
         for (const match of t.matchAll(link)) {
@@ -812,6 +813,7 @@
         const r = renderRichText(text, refs, ctx, msg.id || null, {
           message: msg,
           mdHtml: !!options.mdHtml,
+          wordTranscript: options.format === "docx",
           conversation: options.citationData || null,
           jexRichHtml: !!options.jexRichHtml,
           jexCompactHtml: !!options.jexCompactHtml,
@@ -1292,5 +1294,5 @@ footer code{overflow-wrap:anywhere}
     };
   }
 
-  globalThis.CGX = { createContext, buildTurns, branchLeaves, toMarkdown, toHtml, indexHtml, safeName, formatDate, isArchiveSafeUrl, sanitizeMarkdownLinks, safeInlineSvg, resolveSvgSource, svgDiagrams, withSvgLegend, expandRichSource };
+  globalThis.CGX = { createContext, buildTurns, branchLeaves, toMarkdown, toHtml, indexHtml, safeName, formatDate, isArchiveSafeUrl, sanitizeMarkdownLinks, safeInlineSvg, resolveSvgSource, svgDiagrams, withSvgLegend, expandRichSource, roleLabels: ROLE_LABELS };
 })();
