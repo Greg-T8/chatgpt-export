@@ -2,8 +2,9 @@
 // Description   : Verify general rich templates, document components, and writing blocks.
 // Context       : ChatGPT Markdown Export browser regression suite.
 // Author        : Greg Tate & coding agent
-// Last Modified : 2026-12-03
+// Last Modified : 2026-12-04
 // Revision History:
+//   2026-12-04 - Cover inline components in Markdown tables across export formats.
 //   2026-12-03 - Replay mixed rich documents with charts and isolated failures.
 //   2026-12-03 - Cover safe local rendering of site favicon components.
 //   2026-12-03 - Cover network icons and bounded unknown-icon fallbacks.
@@ -181,6 +182,14 @@
     assert(mixedTableResult.md.includes('| Alpha | Yes |') && !mixedTableResult.md.includes('<text') && parse(marked.parse(mixedTableResult.md)).querySelectorAll('table tbody tr').length === 2, 'Pure Markdown keeps styled component values in a valid table');
     const styledTable = render(mixedTable, {mdHtml:true});
     assert(styledTable.md.includes('<span style="color:#16a34a">Yes</span>') && parse(marked.parse(styledTable.md)).querySelectorAll('table tbody tr').length === 2, 'HTML-enabled Markdown retains table colors without breaking table syntax');
+    // Keep mixed inline components inside their original Markdown table cells.
+    const inlineTable = '| Event | Status | Detail |\n| --- | :---: | --- |\n| Maintenance | <icon name="check-circle" color="success"/> | <bold>Ready</bold> |\n| Failure | <icon name="x" color="danger"/> | <text color="success">Good <italic>state</italic></text> |\n| Other | <favicon url="https://example.com"/> | End |\n\nAfter table.';
+    for (const options of [{}, {mdHtml:true}]) {
+      const result = render(inlineTable, options), htmlDoc = parse(result.html), mdDoc = parse(marked.parse(result.md));
+      const rows = htmlDoc.querySelectorAll('table tbody tr');
+      assert(rows.length === 3 && rows[0].cells[1].querySelector('svg') && rows[1].cells[1].textContent === '×' && rows[1].cells[2].textContent === 'Good state' && rows[2].cells[1].querySelector('[role="img"]'), 'HTML keeps mixed inline components in their table cells');
+      assert(mdDoc.querySelectorAll('table tbody tr').length === 3 && mdDoc.querySelector('table').nextElementSibling?.textContent === 'After table.', 'Markdown keeps every table row and following prose');
+    }
 
     const statesSource = '## Before the selector\n\n{@body const [stage,setStage] = DIL.useState("test")}\n{@body const steps = {test:["Fence the source"],recover:["Bring up the gateway"]}}\n<box border><segmented-control value={stage} onChange={setStage} options={[{label:"Test",value:"test"},{label:"Recover",value:"recover"}]}/><title>{stage}</title>{#each steps[stage] as step}<row><icon name="check-circle-2"/><text>{step}</text></row>{/each}</box>\n\n## After the selector';
     const stateResult = render(statesSource), stateDoc = parse(stateResult.html);

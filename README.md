@@ -164,7 +164,9 @@ Private reasoning and hidden internal tool calls are not exported: only content 
 
 ## Version
 
-Current version: **0.6.68**
+Current version: **0.6.69**
+
+Version **0.6.69** preserves inline components inside Markdown tables so icons and formatted content do not split table rows. See the [release notes](RELEASE_NOTES.md) for validation and limitations.
 
 Version **0.6.68** improves rich-content recovery and diagnostics. Unsupported component, chart, and diagram fragments are isolated while surrounding content is preserved, and diagnostic summaries identify issue scope and category without including source text. See the [release notes](RELEASE_NOTES.md) for validation and limitations.
 

@@ -2,8 +2,9 @@
 // Description   : Collect and package ChatGPT conversations and media.
 // Context       : ChatGPT Markdown Export extension; no book context applies.
 // Author        : Greg Tate & coding agent
-// Last Modified : 2026-12-03
+// Last Modified : 2026-12-04
 // Revision History:
+//   2026-12-04 - Include diagnostics in successful export responses.
 //   2026-12-03 - Report categorized rich rendering failures without source data.
 //   2026-12-02 - Expand document templates before preparing diagram assets.
 //   2026-12-02 - Package adjacent diagram legends in SVG and PNG assets.
@@ -1834,7 +1835,6 @@
     const job=msg.type==='cgx-export-current'?exportCurrent(opts):exportAll(opts);
     job.then(async r=>{
       r.richFallbacks=richIssueSummary.size > 0;
-      const hasIssues=!!(r.failed||r.imageFailures||r.fileFailures||r.richFallbacks);
       diag('export.complete',{count:r.count||0,failed:r.failed||0,imageFailures:r.imageFailures||0,fileFailures:r.fileFailures||0,parts:r.parts||0});
       const exportedItems=r.exportedItems||[];delete r.exportedItems;
       if(msg.type==='cgx-export-all'&&exportedItems.length){
@@ -1854,7 +1854,7 @@
       const autoDeleteResults=r.autoDeleteResults||[];
       const autoDeleteProjectResults=r.autoDeleteProjectResults||[];
       lastExportState={finishedAt:Date.now(),ok:true,count:r.count||0,failed:r.failed||0,parts:r.parts||0,joplinHistory:!!r.joplinHistory,joplin:!!r.joplin,reviewCount:r.reviewCount||0,autoDeleteRequested:!!opts.autoDeleteAfterExport,autoDeleted:autoDeleteResults.filter(x=>x.ok).length,autoDeleteFailed:autoDeleteResults.filter(x=>!x.ok).length,autoDeleteProjectsRequested:!!opts.autoDeleteProjectsAfterExport&&Array.isArray(r.autoDeleteProjectResults),autoDeletedProjects:autoDeleteProjectResults.filter(x=>x.ok).length,autoDeleteProjectsFailed:autoDeleteProjectResults.filter(x=>!x.ok).length};
-      sendResponse({ok:true,...r,diagnostics:hasIssues?diagnosticSnapshot({result:{failed:r.failed||0,image_failures:r.imageFailures||0,file_failures:r.fileFailures||0,parts:r.parts||0}}):null});
+      sendResponse({ok:true,...r,diagnostics:diagnosticSnapshot({result:{failed:r.failed||0,image_failures:r.imageFailures||0,file_failures:r.fileFailures||0,parts:r.parts||0}})});
     }).catch(e=>{
       diag('export.failure',{error:e});
       const cancelled=e.name==='AbortError';

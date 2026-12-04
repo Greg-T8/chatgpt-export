@@ -215,3 +215,8 @@
 3. Wait for its diagrams to render.
 4. Export with **Save images** enabled.
 5. Open the exported HTML and compare its diagram labels, geometry, and styling with ChatGPT.
+## 0.6.69 (2026-12-04)
+
+- Preserve inline rich components within Markdown table rows across HTML and Markdown exports.
+- Local renderer replay preserved all seven rows in the supplied conversation source. Browser regression suites and a live extension export remain unverified.
+

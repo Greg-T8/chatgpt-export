@@ -2,8 +2,9 @@
 // Description   : Manage ChatGPT export options and the page connector.
 // Context       : ChatGPT Markdown Export extension toolbar interface.
 // Author        : Greg Tate & coding agent
-// Last Modified : 2026-12-03
+// Last Modified : 2026-12-04
 // Revision History:
+//   2026-12-04 - Make diagnostics available after successful exports.
 //   2026-12-03 - Surface diagnostic logs for partial rich rendering.
 //   2026-12-02 - Load the shared rich-content parser before the renderer.
 // ---------------------------------------------------------------------------
@@ -600,13 +601,12 @@ async function run(type, optionOverrides = {}) {
     }
     showProgress(100);
     const hasIssues = !!(r.failed || r.imageFailures || r.fileFailures || r.richFallbacks || (r.autoDeleteResults && r.autoDeleteResults.some((entry) => !entry.ok)) || (r.autoDeleteProjectResults && r.autoDeleteProjectResults.some((entry) => !entry.ok)));
-    if (hasIssues) {
-      prepareDiagnosticLog({
-        remote: r.diagnostics || null,
-        result: { failed: r.failed || 0, image_failures: r.imageFailures || 0, file_failures: r.fileFailures || 0, automatic_deletions_failed: r.autoDeleteResults ? r.autoDeleteResults.filter((entry) => !entry.ok).length : 0, project_deletions_failed: r.autoDeleteProjectResults ? r.autoDeleteProjectResults.filter((entry) => !entry.ok).length : 0, count: r.count || 0, parts: r.parts || 0, conversation_failures: r.failureDetails || [] }
-      });
-      text += " Diagnostic log available below.";
-    }
+    // Keep diagnostics available even when an export reports no detected failures.
+    prepareDiagnosticLog({
+      remote: r.diagnostics || null,
+      result: { failed: r.failed || 0, image_failures: r.imageFailures || 0, file_failures: r.fileFailures || 0, automatic_deletions_failed: r.autoDeleteResults ? r.autoDeleteResults.filter((entry) => !entry.ok).length : 0, project_deletions_failed: r.autoDeleteProjectResults ? r.autoDeleteProjectResults.filter((entry) => !entry.ok).length : 0, count: r.count || 0, parts: r.parts || 0, conversation_failures: r.failureDetails || [] }
+    });
+    if (hasIssues) text += " Diagnostic log available below.";
     setStatus(text, hasIssues);
     offerReview(r.reviewCount || 0);
   } catch (e) {

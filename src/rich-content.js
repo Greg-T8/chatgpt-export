@@ -2,8 +2,9 @@
 // Description   : Parse bounded rich templates and render safe document components.
 // Context       : ChatGPT Markdown Export; shared document and SVG source pipeline.
 // Author        : Greg Tate & coding agent
-// Last Modified : 2026-12-03
+// Last Modified : 2026-12-04
 // Revision History:
+//   2026-12-04 - Preserve inline components within Markdown table structure.
 //   2026-12-03 - Isolate rich rendering failures and preserve structured chart data.
 //   2026-12-03 - Render site favicon components as local neutral symbols.
 //   2026-12-03 - Render network icons and contain unknown icon fallbacks.
@@ -800,9 +801,10 @@
   // Render component structure while delegating ordinary prose and code to Markdown.
   function renderComponents(input, format, options = {}) {
     const literals = protect(String(input));
-    // Normalize inline text components before splitting the surrounding Markdown table.
+    // Protect inline component boundaries until Markdown has parsed the entire table.
     const lines = literals.source.split('\n');
     const tableInline = new Map();
+    const inlineTags = new Set(['text','badge','bold','italic','link','icon','favicon']);
     const delimiter = (line) => {
       const cells = line.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/);
       return cells.length >= 2 && cells.every((cell) => /^\s*:?-{3,}:?\s*$/.test(cell));
@@ -810,20 +812,23 @@
     for (let index = 0; index + 1 < lines.length; index++) {
       if (!lines[index].includes('|') || !delimiter(lines[index + 1])) continue;
       for (let row = index; row < lines.length && lines[row].includes('|'); row++) {
-        lines[row] = lines[row].replace(/<text\b[^>]*>[\s\S]*?<\/text\s*>/gi, (fragment) => {
-          const tag = markupTag(fragment, 0), attrs = Object.create(null);
-          if (!tag) return fragment;
-          for (const attr of attributeTokens(tag)) if (attr.kind !== 'expression') attrs[attr.name] = decodeEntities(attr.value);
-          const body = fragment.slice(tag.end).replace(/<\/text\s*>$/i, '');
-          if (format === 'html') {
-            // Restore only our own typed styling after Markdown has escaped raw HTML.
-            let marker = `CGXTABLE${tableInline.size}Z`;
-            while (literals.source.includes(marker)) marker += 'Z';
-            tableInline.set(marker, `<span style="${componentStyle('text', attrs)}">${globalThis.marked.parseInline(body)}</span>`);
-            return marker;
-          }
-          return options.htmlAllowed ? `<span style="${componentStyle('text', attrs)}">${body}</span>` : body;
-        });
+        const source = lines[row], stack = [], ranges = [];
+        for (const token of markupTags(source)) {
+          if (!inlineTags.has(token.tag)) continue;
+          if (token.closing) {
+            if (stack.at(-1)?.tag !== token.tag) continue;
+            const start = stack.pop().start;
+            if (!stack.length) ranges.push([start, token.end]);
+          } else if (token.selfClosing || voidComponents.has(token.tag)) {
+            if (!stack.length) ranges.push([token.start, token.end]);
+          } else stack.push({tag:token.tag,start:token.start});
+        }
+        for (const [start, end] of ranges.reverse()) {
+          let marker = `CGXTABLE${tableInline.size}Z`;
+          while (literals.source.includes(marker)) marker += 'Z';
+          tableInline.set(marker, componentTree(source.slice(start, end)));
+          lines[row] = lines[row].slice(0, start) + marker + lines[row].slice(end);
+        }
       }
     }
     const tree = componentTree(lines.join('\n'));
@@ -943,7 +948,11 @@
       return `<${element}${href}${className} style="${componentStyle(tag, attrs)}">${children(['row','text','title','caption','badge','bold','italic','link'].includes(tag))}</${element}>`;
     };
     let result = render(tree);
-    for (const [marker, html] of tableInline) result = result.split(marker).join(html);
+    for (const [marker, node] of tableInline) {
+      const target = format === 'md' && options.htmlAllowed ? 'html' : format;
+      const value = node.children.map((child) => render(child, true, target)).join('');
+      result = result.split(marker).join(format === 'md' ? value.replace(/\|/g, '&#124;').replace(/\r?\n/g, ' ') : value);
+    }
     return result;
   }
 
