@@ -2,7 +2,7 @@
 
 A lightweight browser extension for archiving ChatGPT conversations in durable, reusable formats: Markdown, HTML, and ZIP.
 
-I adapted the [original chatgpt-export project](https://github.com/thekester/chatgpt-export) for personal use using a coding agent.
+I adapted the [original chatgpt-export project](https://github.com/thekester/chatgpt-export) for personal use using a coding agent (all vibe-coded).
 
 It works with Chrome, Chromium, Edge, and Firefox without an intermediary server. Exports use the data available from the current ChatGPT session and preserve media, files, sources, and metadata whenever available.
 
