@@ -4,6 +4,8 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-04
 // Revision History:
+//   2026-12-04 - Cover nested checklist change handlers from the supplied export.
+//   2026-12-04 - Cover object-backed grouped checklist snapshots.
 //   2026-12-04 - Cover inline components in Markdown tables across export formats.
 //   2026-12-03 - Replay mixed rich documents with charts and isolated failures.
 //   2026-12-03 - Cover safe local rendering of site favicon components.
@@ -60,6 +62,13 @@
     const checklistSource = '{@body const criteria=["First","Second"]}{@body const [checks,setChecks]=DIL.useState(criteria.map(()=>false))}<card><caption>{checks.filter(Boolean).length} of {criteria.length} passed</caption>{#each criteria as item,i}<checkbox checked={checks[i]} onChange={v=>setChecks(v)}>{item}</checkbox>{/each}<button onClick={()=>run()}>Copy</button></card>';
     const checklistResult = render(checklistSource), checklistDoc = parse(checklistResult.html);
     assert(checklistDoc.body.textContent.includes('0 of 2 passed') && checklistDoc.body.textContent.includes('☐ First') && checklistResult.md.includes('- [ ] Second') && !checklistResult.html.includes('onChange') && !checklistDoc.body.textContent.includes('Copy'), 'Interactive checklists export their initial state without executing handlers');
+    const groupedSource = '{@body const groups=[["Alpha",["First","Second"]],["Beta",["Third"]]]}{@body const [selected,setSelected]=DIL.useState({})}<card><caption>{Object.values(selected).filter(Boolean).length} of {groups.reduce((sum,group)=>sum+group[1].length,0)} addressed</caption><box width={`${Object.values(selected).filter(Boolean).length/groups.reduce((sum,group)=>sum+group[1].length,0)*100}%`}/>{#each groups as group,i}<text>{group[0]}</text>{#each group[1] as item,j}<checkbox checked={!!selected[`${i}-${j}`]} onChange={v=>setSelected(v)} lineThrough={!!selected[`${i}-${j}`]}>{item}</checkbox>{/each}{/each}</card>';
+    const groupedResult = render(groupedSource), groupedDoc = parse(groupedResult.html);
+    assert(groupedDoc.body.textContent.includes('0 of 3 addressed') && groupedDoc.body.textContent.includes('☐ Third') && groupedResult.md.includes('- [ ] First') && !groupedDoc.body.textContent.includes('Original source is preserved'), 'Object-backed grouped checklists render a static initial snapshot');
+    const comparisonSource = '{@body const fields=["First","Second"]}{@body const [checked,setChecked]=DIL.useState({})}<box><text>{Object.values(checked).filter(Boolean).length}/{fields.length} compared</text>{#each fields as field,i}<checkbox key={field} checked={!!checked[field]} onChange={v=>setChecked(p=>({...p,[field]:v}))} lineThrough={false}>{field}</checkbox>{/each}</box>';
+    const comparisonResult = render(comparisonSource), comparisonDoc = parse(comparisonResult.html);
+    assert(comparisonDoc.body.textContent.includes('0/2 compared') && comparisonDoc.body.textContent.includes('☐ First') && comparisonResult.md.includes('- [ ] Second') && !comparisonDoc.body.textContent.includes('Original source is preserved'), 'Object-backed comparison checklists omit nested handlers and render unchecked items');
+    assert(CGXRich.expand('{@body const rows=[[1]]}<card>{rows.reduce((a,q)=>evil(q),0)}</card>', false, true).unsupported, 'Unrecognized reduction callbacks remain unsupported');
     const failedLoop = '{#each getItems() as item}<text>{item}</text>{/each}';
     const isolated = render(`## Before\n\n${failedLoop}\n\n## After`);
     const isolatedDoc = parse(isolated.html);

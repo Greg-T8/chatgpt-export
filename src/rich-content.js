@@ -4,6 +4,7 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-04
 // Revision History:
+//   2026-12-04 - Render object-backed checklist snapshots and bounded counts.
 //   2026-12-04 - Preserve code tabs and readable icon labels in Word transcripts.
 //   2026-12-04 - Preserve inline components within Markdown table structure.
 //   2026-12-03 - Isolate rich rendering failures and preserve structured chart data.
@@ -178,6 +179,7 @@
     let cursor = tag.attrsStart;
     while (cursor < tag.attrsEnd) {
       if (/\s/.test(tag.raw[cursor])) { cursor++; continue; }
+      const nameStart = cursor;
       const name = tag.raw.slice(cursor).match(/^[\w:-]+/)?.[0];
       if (!name) { cursor++; continue; }
       cursor += name.length;
@@ -190,13 +192,13 @@
         cursor++;
         const first = cursor;
         while (cursor < tag.attrsEnd && tag.raw[cursor] !== char) { if (tag.raw[cursor] === '\\') cursor++; cursor++; }
-        yield {name,kind:'quoted',value:tag.raw.slice(first, cursor),start,end:++cursor};
+        yield {name,kind:'quoted',value:tag.raw.slice(first, cursor),nameStart,start,end:++cursor};
       } else if (char === '{') {
         const value = brace(tag.raw, cursor); cursor = value.end;
-        yield {name,kind:'expression',value:value.body,start,end:cursor};
+        yield {name,kind:'expression',value:value.body,nameStart,start,end:cursor};
       } else {
         while (cursor < tag.attrsEnd && !/\s/.test(tag.raw[cursor])) cursor++;
-        yield {name,kind:'literal',value:tag.raw.slice(start, cursor),start,end:cursor};
+        yield {name,kind:'literal',value:tag.raw.slice(start, cursor),nameStart,start,end:cursor};
       }
     }
   }
@@ -219,7 +221,7 @@
       if (!Array.isArray(values) || values.length > 256) throw new Error('Unsupported checklist initializer');
       return values.map(() => false);
     }
-    const lexer = /\s+|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|[A-Za-z_$][\w$]*|===|!==|==|!=|<=|>=|&&|\|\||\?\?|[()[\]{},.:?+\-*/%!<>]/gy;
+    const lexer = /\s+|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|[A-Za-z_$][\w$]*|===|!==|=>|==|!=|<=|>=|&&|\|\||\?\?|[()[\]{},.:?+\-*/%!<>]/gy;
     const tokens = [];
     let position = 0, cursor = 0;
     while (position < source.length) {
@@ -260,6 +262,12 @@
           cursor++;
         }
         expect('}'); node = {kind:'object',fields};
+      } else if (token === 'Object' && tokens.slice(cursor, cursor + 3).join(' ') === '. values (') {
+        // Count object-backed checklist entries without invoking source functions.
+        cursor += 3;
+        const object = conditional(depth + 1);
+        expect(')'); expect('.'); expect('filter'); expect('('); expect('Boolean'); expect(')'); expect('.'); expect('length');
+        node = {kind:'objectCheckedCount',object};
       } else if (token === 'Math' && tokens[cursor] === '.' && numericFunctions.has(tokens[cursor + 1]) && tokens[cursor + 2] === '(') {
         // Parse bounded arguments for explicitly registered, pure numeric functions.
         const [operation, minimum, maximum] = numericFunctions.get(tokens[cursor + 1]);
@@ -288,7 +296,13 @@
         // Count checked items using only the fixed filter(Boolean).length idiom.
         if (tokens.slice(cursor, cursor + 7).join(' ') === '. filter ( Boolean ) . length') {
           cursor += 7; node = {kind:'checkedCount',name:token};
-        } else node = {kind:'variable',name:token};
+        } else {
+          // Recognize only a sum of nested array lengths, not arbitrary callbacks.
+          const parts = tokens.slice(cursor, cursor + 20);
+          const match = parts.join(' ').match(/^\. reduce \( \( ([A-Za-z_$][\w$]*) , ([A-Za-z_$][\w$]*) \) => \1 \+ \2 \[ (\d+) \] \. length , 0 \)/);
+          if (match) { cursor += match[0].split(' ').length; node = {kind:'nestedLengthSum',name:token,index:Number(match[3])}; }
+          else node = {kind:'variable',name:token};
+        }
       }
       else throw new Error('Unsupported expression value');
       while (tokens[cursor] === '.' || tokens[cursor] === '[') {
@@ -357,6 +371,18 @@
         if (!Array.isArray(values) || values.length > 256) throw new Error('Unsupported checklist count');
         return values.filter(Boolean).length;
       }
+      if (node.kind === 'objectCheckedCount') {
+        // Limit counting to own values of a bounded data object.
+        const object = read(node.object);
+        if (!object || typeof object !== 'object' || Array.isArray(object) || Object.keys(object).length > 256) throw new Error('Unsupported checklist count');
+        return Object.values(object).filter(Boolean).length;
+      }
+      if (node.kind === 'nestedLengthSum') {
+        // Sum only bounded array lengths from the declared data binding.
+        const rows = own(environment, node.name) && environment[node.name];
+        if (!Array.isArray(rows) || rows.length > 256 || !rows.every((row) => Array.isArray(row) && Array.isArray(row[node.index]) && row[node.index].length <= 256)) throw new Error('Unsupported checklist count');
+        return rows.reduce((sum, row) => sum + row[node.index].length, 0);
+      }
       if (node.kind === 'array') return node.children.map(read);
       if (node.kind === 'numericCall') {
         // Refuse nonnumeric arguments instead of coercing conversation data.
@@ -378,7 +404,12 @@
       }
       if (node.kind === 'property') {
         const value = read(node.object), key = read(node.key);
-        if (blocked.has(String(key)) || value === null || typeof value !== 'object' || !own(value, key)) throw new Error('Unsupported property access');
+        if (blocked.has(String(key)) || value === null || typeof value !== 'object') throw new Error('Unsupported property access');
+        if (!own(value, key)) {
+          // Missing keys in object-backed state represent unchecked items.
+          if (budget.stateObjects.has(value)) return undefined;
+          throw new Error('Unsupported property access');
+        }
         return value[key];
       }
       if (node.kind === 'conditional') return read(node.test) ? read(node.yes) : read(node.no);
@@ -480,9 +511,9 @@
       for (const tag of markupTags(source)) {
         let markup = '', cursor = 0;
         for (const attr of attributeTokens(tag)) {
-          if (/^on[a-z]/i.test(attr.name)) {
+          if (/^on[a-z]/i.test(attr.name) && attr.nameStart !== undefined) {
             // Omit interactive handlers from static exports without evaluating them.
-            markup += tag.raw.slice(cursor, attr.start);
+            markup += tag.raw.slice(cursor, attr.nameStart);
             cursor = attr.end;
             continue;
           }
@@ -512,7 +543,7 @@
         }
         return output + source.slice(cursor, end);
       };
-      const budget = {operations:200000,iterations:0,size:0};
+      const budget = {operations:200000,iterations:0,size:0,stateObjects:new WeakSet()};
       const sequence = (start, nested, depth, limit = source.length) => {
         if (depth > 12) throw new Error('Template nesting limit exceeded');
         const nodes = [];
@@ -564,7 +595,7 @@
           } else if (!strict && body.startsWith('@body ')) {
             const state = body.match(/^@body\s+const\s+\[\s*([A-Za-z_$][\w$]*)\s*,\s*[A-Za-z_$][\w$]*\s*\]\s*=\s*DIL\.useState\(([\s\S]+)\)\s*;?$/);
             const binding = state || body.match(/^@body\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*([\s\S]+?)\s*;?$/);
-            nodes.push({kind:'binding',binding,raw:source.slice(open, cursor)});
+            nodes.push({kind:'binding',binding,state:!!state,raw:source.slice(open, cursor)});
           } else {
             const attribute = body.match(/^#(attribute|border|chart)\s+([\s\S]*)$/);
             nodes.push({kind:'value',expression:attribute ? attribute[2] : value.body,attribute:attribute?.[1],raw:source.slice(open, value.end)});
@@ -611,6 +642,7 @@
           const [, name, initializer] = node.binding || [];
           if (!name || blocked.has(name)) throw new Error('Unsupported template declaration');
           environment[name] = expression(initializer, environment, budget);
+          if (node.state && environment[name] && typeof environment[name] === 'object' && !Array.isArray(environment[name])) budget.stateObjects.add(environment[name]);
           return null;
         }
         if (node.kind === 'each') {
