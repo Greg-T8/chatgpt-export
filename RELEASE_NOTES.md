@@ -1,5 +1,27 @@
 # Release notes
 
+## 0.6.70 (2026-12-04)
+
+### Added
+
+- Export editable Word transcripts from the toolbar or conversation picker. The extension creates documents locally using the dumpme Word design.
+- Embed available images, preserve links, tables, lists, code, and turn boundaries, and identify unavailable images in the transcript.
+- Export alternate branches as separate documents. Batch exports and exports with companion files use ZIP archives.
+
+### Fixed
+
+- Preserve spaces between adjacent inline components and preserve code-block tabs in Word exports.
+
+### Validation
+
+- Headless Chrome passed 18 Word, 78 rich-content, and 67 SVG regression checks using local fixtures. The packaged popup's Word actions passed with a stubbed extension API.
+- Microsoft Word opened a synthetic document and exported it to PDF. A live ChatGPT export and visual inspection of the rendered document remain unverified.
+
+### Limitations
+
+- If the conversation API is unavailable, the Word export uses the open page and identifies that limited scope in the document.
+- Available fonts affect the final appearance. Unavailable images are marked in the document.
+
 ## 0.6.68 (2026-12-03)
 
 ### Changed
