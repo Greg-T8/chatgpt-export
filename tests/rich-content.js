@@ -4,6 +4,7 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-05
 // Revision History:
+//   2026-12-05 - Retain generated image tool results in compact exports.
 //   2026-12-05 - Cover segmented graphics with state-derived declarations.
 //   2026-12-04 - Cover nested checklist change handlers from the supplied export.
 //   2026-12-04 - Cover object-backed grouped checklist snapshots.
@@ -31,6 +32,16 @@
   };
   const parse = (html) => new DOMParser().parseFromString(html, 'text/html');
   try {
+    // Keep generated images while omitting unrelated intermediate tool content.
+    const imageConversation = {current_node:'answer',mapping:{
+      user:{parent:null,message:{id:'user',author:{role:'user'},content:{content_type:'text',parts:['Create an image']}}},
+      search:{parent:'user',message:{id:'search',author:{role:'tool',name:'search'},content:{content_type:'text',parts:['Internal search']}}},
+      image:{parent:'search',message:{id:'image',author:{role:'tool',name:'generator'},content:{content_type:'multimodal_text',parts:[{content_type:'image_asset_pointer',asset_pointer:'sediment://file_generated',metadata:{generation:{}}}]}}},
+      answer:{parent:'image',message:{id:'answer',author:{role:'assistant'},content:{content_type:'text',parts:['Final answer']}}},
+    }};
+    const imageContext = CGX.createContext();
+    const imageTurns = CGX.buildTurns(imageConversation, imageContext, null, {thinking:false});
+    assert(imageTurns.length === 3 && imageTurns[1].html.join('').includes('<img ') && imageTurns[2].md.join('').includes('Final answer') && imageContext.images.some((image) => image.candidates.includes('asset:file_generated')) && !imageTurns.some((turn) => turn.md.join('').includes('Internal search')), 'Compact exports retain generated images and the final answer without intermediate tool text');
     const sourceCode = await (await fetch('../src/content.js')).text();
     const instrumented = sourceCode.replace('const api = globalThis.browser ?? globalThis.chrome;', 'const api = testApi;')
       .replace(/\}\)\(\);\s*$/, 'globalThis.richTest = {prepareSourceDiagrams,exportConversation,diagnosticSnapshot};})();');

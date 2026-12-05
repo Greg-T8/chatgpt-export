@@ -2,8 +2,9 @@
 // Description   : Render ChatGPT conversations as Markdown and HTML.
 // Context       : ChatGPT Markdown Export extension; no book context applies.
 // Author        : Greg Tate & coding agent
-// Last Modified : 2026-12-04
+// Last Modified : 2026-12-05
 // Revision History:
+//   2026-12-05 - Retain generated images when compacting assistant turns.
 //   2026-12-04 - Convert source CodeBlock components to fenced code.
 //   2026-12-04 - Request Word-specific rendering for code and inline icons.
 //   2026-12-03 - Keep successfully rendered blocks when rich content partially fails.
@@ -958,7 +959,9 @@
         if (!isThinkingDurationOnly(r.text)) thinking.push(r.text);
         continue;
       }
-      turns.push({ role: r.role, md: [r.md], html: [r.html], messageId: msg.id || null, createdAt: msg.create_time || null, sourceRole: msg.author && msg.author.role || r.role });
+      // Generated images are answer content even when returned by a tool.
+      const generatedImage = msg.author?.role === 'tool' && (msg.content?.parts || []).some((part) => isImagePart(part) && (part.metadata?.generation || part.metadata?.dalle));
+      turns.push({ role: r.role, md: [r.md], html: [r.html], messageId: msg.id || null, createdAt: msg.create_time || null, sourceRole: msg.author && msg.author.role || r.role, generatedImage });
     }
     if (!options.thinking) {
       // A modern ChatGPT answer can be represented by several consecutive
@@ -971,7 +974,7 @@
       const flush = () => {
         if (!pending.length) return;
         const preferred = [...pending].reverse().find((t) => t.sourceRole === "assistant") || pending[pending.length - 1];
-        compact.push(preferred);
+        compact.push(...pending.filter((turn) => turn === preferred || turn.generatedImage));
         pending = [];
       };
       for (const turn of turns) {
