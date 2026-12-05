@@ -4,6 +4,9 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-05
 // Revision History:
+//   2026-12-05 - Render standalone selectors and bounded array operations.
+//   2026-12-05 - Support directional box padding in rich content.
+//   2026-12-05 - Render bounded calculator snapshots from initial state.
 //   2026-12-05 - Expand segmented graphic states and their dependent bindings.
 //   2026-12-04 - Render object-backed checklist snapshots and bounded counts.
 //   2026-12-04 - Preserve code tabs and readable icon labels in Word transcripts.
@@ -26,8 +29,8 @@
   const escape = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
   const codePattern = /(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\1[ \t]*(?=\n|$)|$)|(`+)[^\n]*?\2|<\/?[A-Za-z]/g;
   const templatePattern = /`(?:\\[\s\S]|[^`\\])*`/y;
-  const componentTags = new Set(['writingblock','card','row','col','box','grid','grid-item','table','table-row','table-cell','text','title','caption','badge','divider','spacer','checkbox','button','list','list-item','bold','italic','icon','favicon','link','chart','rich-fallback']);
-  const voidComponents = new Set(['divider','spacer','icon','favicon','chart','rich-fallback']);
+  const componentTags = new Set(['writingblock','card','row','col','box','grid','grid-item','table','table-row','table-cell','text','title','caption','label','input','badge','divider','spacer','checkbox','button','list','list-item','bold','italic','icon','favicon','link','chart','segmented-control','rich-fallback']);
+  const voidComponents = new Set(['divider','spacer','input','icon','favicon','chart','segmented-control','rich-fallback']);
   const numericFunctions = new Map([
     ['floor', [Math.floor, 1, 1]], ['ceil', [Math.ceil, 1, 1]],
     ['round', [Math.round, 1, 1]], ['trunc', [Math.trunc, 1, 1]],
@@ -222,7 +225,7 @@
       if (!Array.isArray(values) || values.length > 256) throw new Error('Unsupported checklist initializer');
       return values.map(() => false);
     }
-    const lexer = /\s+|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|[A-Za-z_$][\w$]*|===|!==|=>|==|!=|<=|>=|&&|\|\||\?\?|[()[\]{},.:?+\-*/%!<>]/gy;
+    const lexer = /\s+|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|[A-Za-z_$][\w$]*|\.\.\.|===|!==|=>|==|!=|<=|>=|&&|\|\||\?\?|[()[\]{},.:?+\-*/%!<>]/gy;
     const tokens = [];
     let position = 0, cursor = 0;
     while (position < source.length) {
@@ -246,7 +249,9 @@
         const children = [];
         while (tokens[cursor] !== ']') {
           if (children.length >= 256) throw new Error('Array size limit exceeded');
-          children.push(conditional(depth + 1));
+          const spread = tokens[cursor] === '...';
+          if (spread) cursor++;
+          children.push({spread,value:conditional(depth + 1)});
           if (tokens[cursor] !== ',') break;
           cursor++;
         }
@@ -283,6 +288,11 @@
         expect(')');
         if (args.length < minimum) throw new Error('Invalid numeric function arguments');
         node = {kind:'numericCall',operation,args};
+      } else if (token === 'Number' && tokens[cursor] === '(') {
+        cursor++;
+        const argument = conditional(depth + 1);
+        expect(')');
+        node = {kind:'numberConversion',argument};
       } else if (token === 'Array' && tokens[cursor] === '.' && tokens[cursor + 1] === 'from' && tokens[cursor + 2] === '(') {
         // Recognize only Array.from with a single length object, never arbitrary calls.
         cursor += 3;
@@ -301,13 +311,42 @@
           // Recognize only a sum of nested array lengths, not arbitrary callbacks.
           const parts = tokens.slice(cursor, cursor + 20);
           const match = parts.join(' ').match(/^\. reduce \( \( ([A-Za-z_$][\w$]*) , ([A-Za-z_$][\w$]*) \) => \1 \+ \2 \[ (\d+) \] \. length , 0 \)/);
+          const sum = parts.join(' ').match(/^\. reduce \( \( ([A-Za-z_$][\w$]*) , ([A-Za-z_$][\w$]*) \) => \1 \+ \2 \. ([A-Za-z_$][\w$]*) , 0 \)/);
           if (match) { cursor += match[0].split(' ').length; node = {kind:'nestedLengthSum',name:token,index:Number(match[3])}; }
+          else if (sum && !blocked.has(sum[3])) { cursor += sum[0].split(' ').length; node = {kind:'propertySum',name:token,key:sum[3]}; }
+          else if (tokens[cursor] === '(' && own(environment, token) && environment[token]?.kind === 'helper') {
+            cursor++;
+            const argument = conditional(depth + 1);
+            expect(')');
+            node = {kind:'helperCall',name:token,argument};
+          }
           else node = {kind:'variable',name:token};
         }
       }
       else throw new Error('Unsupported expression value');
       while (tokens[cursor] === '.' || tokens[cursor] === '[') {
         const access = tokens[cursor++];
+        if (access === '.' && tokens[cursor] === 'includes' && tokens[cursor + 1] === '(') {
+          // Permit only bounded array membership checks, not arbitrary method calls.
+          cursor += 2;
+          const argument = conditional(depth + 1);
+          expect(')');
+          node = {kind:'includes',array:node,argument};
+          continue;
+        }
+        if (access === '.' && tokens[cursor] === 'toLocaleString' && tokens[cursor + 1] === '(') {
+          cursor += 2;
+          const args = [];
+          while (tokens[cursor] !== ')') {
+            if (args.length === 2) throw new Error('Invalid locale formatting arguments');
+            args.push(conditional(depth + 1));
+            if (tokens[cursor] !== ',') break;
+            cursor++;
+          }
+          expect(')');
+          node = {kind:'locale',number:node,args};
+          continue;
+        }
         if (access === '.' && tokens[cursor] === 'toFixed' && tokens[cursor + 1] === '(') {
           // Handle numeric formatting without dispatching a method on conversation data.
           cursor += 2;
@@ -384,7 +423,45 @@
         if (!Array.isArray(rows) || rows.length > 256 || !rows.every((row) => Array.isArray(row) && Array.isArray(row[node.index]) && row[node.index].length <= 256)) throw new Error('Unsupported checklist count');
         return rows.reduce((sum, row) => sum + row[node.index].length, 0);
       }
-      if (node.kind === 'array') return node.children.map(read);
+      if (node.kind === 'propertySum') {
+        const rows = own(environment, node.name) && environment[node.name];
+        if (!Array.isArray(rows) || rows.length > 256 || !rows.every((row) => row && typeof row === 'object' && own(row, node.key) && Number.isFinite(row[node.key]))) throw new Error('Unsupported numeric sum');
+        const total = rows.reduce((sum, row) => sum + row[node.key], 0);
+        if (!Number.isFinite(total)) throw new Error('Non-finite arithmetic result');
+        return total;
+      }
+      if (node.kind === 'numberConversion') {
+        const value = read(node.argument);
+        if (!['string','number','boolean'].includes(typeof value) || (typeof value === 'string' && value.length > 128)) throw new Error('Unsupported number conversion');
+        return Number(value);
+      }
+      if (node.kind === 'helperCall') {
+        const helper = environment[node.name], value = read(node.argument);
+        if (--budget.calls < 0) throw new Error('Expression evaluation limit exceeded');
+        return expression(helper.body, Object.assign(Object.create(null), helper.environment, {[helper.parameter]:value}), budget);
+      }
+      if (node.kind === 'locale') {
+        const number = read(node.number), args = node.args.map(read), options = args[1];
+        if (!Number.isFinite(number) || (args.length && args[0] !== 'en-US') || (options && (typeof options !== 'object' || Array.isArray(options) || Object.keys(options).some((key) => !['style','currency','maximumFractionDigits'].includes(key)) || options.style !== 'currency' || !/^[A-Z]{3}$/.test(options.currency) || !Number.isInteger(options.maximumFractionDigits) || options.maximumFractionDigits < 0 || options.maximumFractionDigits > 6))) throw new Error('Invalid locale formatting arguments');
+        return number.toLocaleString('en-US', options);
+      }
+      if (node.kind === 'array') {
+        const result = [];
+        for (const child of node.children) {
+          const value = read(child.value);
+          if (child.spread) {
+            if (!Array.isArray(value) || result.length + value.length > 256) throw new Error('Array size limit exceeded');
+            result.push(...value);
+          } else result.push(value);
+          if (result.length > 256) throw new Error('Array size limit exceeded');
+        }
+        return result;
+      }
+      if (node.kind === 'includes') {
+        const array = read(node.array), value = read(node.argument);
+        if (!Array.isArray(array) || array.length > 256 || (value !== null && typeof value === 'object')) throw new Error('Unsupported array membership');
+        return array.includes(value);
+      }
       if (node.kind === 'numericCall') {
         // Refuse nonnumeric arguments instead of coercing conversation data.
         const values = node.args.map(read);
@@ -535,6 +612,8 @@
           if (!['expression','literal'].includes(attr.kind)) continue;
           let type = '#attribute';
           if (tag.tag === 'box' && attr.name === 'border') type = '#border';
+          if (tag.tag === 'box' && attr.name === 'padding') type = '#padding';
+          if (tag.tag === 'segmented-control' && attr.name === 'options') type = '#options';
           if (tag.tag === 'chart' && attr.name === 'content') type = '#chart';
           const value = attr.kind === 'expression' ? `{${type} ${attr.value}}` : escape(attr.value);
           markup += tag.raw.slice(cursor, attr.start) + '"' + value + '"';
@@ -557,7 +636,7 @@
         }
         return output + source.slice(cursor, end);
       };
-      const budget = {operations:200000,iterations:0,size:0,stateObjects:new WeakSet()};
+      const budget = {operations:200000,iterations:0,size:0,calls:1024,stateObjects:new WeakSet()};
       const sequence = (start, nested, depth, limit = source.length) => {
         if (depth > 12) throw new Error('Template nesting limit exceeded');
         const nodes = [];
@@ -607,11 +686,11 @@
             if (children.stop !== '/if') throw new Error('Unclosed conditional');
             nodes.push({kind:'if',branches,start:open,end:cursor});
           } else if (!strict && body.startsWith('@body ')) {
-            const state = body.match(/^@body\s+const\s+\[\s*([A-Za-z_$][\w$]*)\s*,\s*[A-Za-z_$][\w$]*\s*\]\s*=\s*DIL\.useState\(([\s\S]+)\)\s*;?$/);
-            const binding = state || body.match(/^@body\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*([\s\S]+?)\s*;?$/);
-            nodes.push({kind:'binding',binding,state:!!state,raw:source.slice(open, cursor)});
+            const state = body.match(/^@body\s+const\s+\[\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*\]\s*=\s*DIL\.useState\(([\s\S]+)\)\s*;?$/);
+            const binding = state ? [state[0],state[1],state[3]] : body.match(/^@body\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*([\s\S]+?)\s*;?$/);
+            nodes.push({kind:'binding',binding,state:!!state,setter:state?.[2],raw:source.slice(open, cursor)});
           } else {
-            const attribute = body.match(/^#(attribute|border|chart)\s+([\s\S]*)$/);
+            const attribute = body.match(/^#(attribute|border|padding|chart|options)\s+([\s\S]*)$/);
             nodes.push({kind:'value',expression:attribute ? attribute[2] : value.body,attribute:attribute?.[1],raw:source.slice(open, value.end)});
           }
         }
@@ -655,7 +734,10 @@
         if (node.kind === 'binding') {
           const [, name, initializer] = node.binding || [];
           if (!name || blocked.has(name)) throw new Error('Unsupported template declaration');
-          environment[name] = expression(initializer, environment, budget);
+          const helper = initializer.match(/^([A-Za-z_$][\w$]*)\s*=>\s*([\s\S]+)$/);
+          if (helper && !blocked.has(helper[1])) environment[name] = {kind:'helper',parameter:helper[1],body:helper[2],environment:Object.assign(Object.create(null), environment)};
+          else environment[name] = expression(initializer, environment, budget);
+          if (node.setter && !blocked.has(node.setter)) environment[node.setter] = '[static setter]';
           if (node.state && environment[name] && typeof environment[name] === 'object' && !Array.isArray(environment[name])) budget.stateObjects.add(environment[name]);
           return null;
         }
@@ -687,6 +769,11 @@
         if (node.attribute === 'border' && value && typeof value === 'object' && !Array.isArray(value)) {
           return escape(JSON.stringify({size:value.size,color:value.color}));
         }
+        if (node.attribute === 'padding' && value && typeof value === 'object' && !Array.isArray(value)) {
+          if (Object.keys(value).some((key) => !['top','right','bottom','left'].includes(key) || !Number.isFinite(value[key]) || value[key] < 0 || value[key] > 256)) throw new Error('Invalid padding');
+          return escape(JSON.stringify(value));
+        }
+        if (node.attribute === 'options' && Array.isArray(value) && value.length <= 256 && value.every((item) => item && typeof item.label === 'string' && typeof item.value === 'string')) return escape(JSON.stringify(value.map(({label,value}) => ({label,value}))));
         if (node.attribute === 'chart' && owner === 'chart') {
           if (!chartTable(value)) throw new Error('Invalid chart data');
           return escape(JSON.stringify(value));
@@ -806,6 +893,13 @@
       set('background', color(attrs.background)); set('width', length(attrs.width || attrs.size));
       set('height', /^\d+(?:\.\d+)?$/.test(attrs.height || '') ? `${attrs.height}px` : length(attrs.height || attrs.size));
       set('padding', length(attrs.padding || attrs.p)); set('border-radius', {full:'9999px',sm:'4px',md:'8px',lg:'12px',xl:'16px'}[attrs.radius]);
+      if (attrs.padding?.startsWith('{')) {
+        // Apply only validated directional spacing values.
+        try {
+          const padding = JSON.parse(attrs.padding);
+          for (const side of ['top','right','bottom','left']) if (Number.isFinite(padding[side]) && padding[side] >= 0 && padding[side] <= 256) set(`padding-${side}`, length(String(padding[side])));
+        } catch (_) { /* Ignore malformed padding. */ }
+      }
       if (attrs.width || attrs.size) styles.push('flex-shrink:0');
       if (/^\d+(?:\.\d+)?$/.test(attrs.flex || '')) set('flex', attrs.flex);
       if (attrs.border === 'true') styles.push('border:1px solid #e5e7eb');
@@ -879,6 +973,8 @@
       }
     }
     const tree = componentTree(lines.join('\n'));
+    // Identify cards containing inputs so their initial values are clearly labeled.
+    const containsInput = (node) => node.tag === 'input' || (node.children || []).some(containsInput);
     const markdown = globalThis.marked;
     const dedent = (value) => {
       const lines = value.split('\n'), nonempty = lines.filter((line) => line.trim() && !/^(?:CGXT\d+Z|!\[[^\]]*\]\(CGXIMG\d+Z\))$/.test(line.trim()));
@@ -910,9 +1006,21 @@
     const render = (node, inline = false, target = format, componentIndent = false) => {
       if (node.text !== undefined) return plain(node.text, inline, target, componentIndent);
       const attrs = node.attrs || {}, tag = node.tag;
+      if (tag === 'card' && !node.snapshot && containsInput(node)) {
+        const snapshot = {...node,snapshot:true,children:node.children.map((child) => child.tag === 'caption' ? {...child,children:child.children.map((part) => part.text === undefined ? part : {...part,text:part.text.replace(/editable inputs/gi, 'initial values')})} : child)};
+        const notice = target === 'md' ? '*Static snapshot; inputs are not editable.*\n\n' : '<p>Static snapshot; inputs are not editable.</p>';
+        return notice + render(snapshot, inline, target, componentIndent);
+      }
       const children = (childInline = false) => node.children.map((child) => render(child, childInline, target, !['root','writingblock'].includes(tag))).join('');
       if (tag === 'root') return children();
       if (tag === 'rich-fallback') return renderFallback(attrs.source || '', target);
+      if (tag === 'segmented-control') {
+        // Display the initial selection as a non-interactive snapshot.
+        let selected;
+        try { selected = JSON.parse(attrs.options).find((item) => item.value === attrs.value); } catch (_) { /* Retain an unavailable selection. */ }
+        const label = selected?.label || attrs.value || 'Unavailable';
+        return target === 'md' ? `**Selected:** ${escape(label)} (static snapshot)\n\n` : `<p><strong>Selected:</strong> ${escape(label)} (static snapshot)</p>`;
+      }
       if (target === 'md' && options.htmlAllowed && ['card','row','box','grid','table','writingblock','chart'].includes(tag)) return `\n\n${render(node, inline, 'html')}\n\n`;
       if (tag === 'chart') {
         // Export the chart's data rather than approximating its interactive presentation.
@@ -983,6 +1091,7 @@
       }
       if (tag === 'divider') return target === 'md' ? '\n\n---\n\n' : attrs.color === 'subtle' ? '<hr style="width:100%;margin:8px 0;border-color:#e5e7eb">' : '<hr>';
       if (tag === 'spacer') return target === 'md' ? '' : '<span style="flex:1"></span>';
+      if (tag === 'input') return target === 'md' ? `**${escape(attrs.value || '')}**` : `<span>${escape(attrs.value || '')}</span>`;
       if (tag === 'checkbox') {
         // Preserve the initial checklist state as non-interactive text.
         const label = children(true).trim(), checked = attrs.checked === 'true';

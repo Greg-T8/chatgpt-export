@@ -4,6 +4,9 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-05
 // Revision History:
+//   2026-12-05 - Cover standalone selectors, array spreads, and checklist membership.
+//   2026-12-05 - Cover directional padding without losing box content.
+//   2026-12-05 - Verify static calculator values and restricted helper calls.
 //   2026-12-05 - Retain generated image tool results in compact exports.
 //   2026-12-05 - Cover segmented graphics with state-derived declarations.
 //   2026-12-04 - Cover nested checklist change handlers from the supplied export.
@@ -32,6 +35,18 @@
   };
   const parse = (html) => new DOMParser().parseFromString(html, 'text/html');
   try {
+    const recoverySource = '{@body const [kind,setKind]=DIL.useState("sql")}{@body const [mode,setMode]=DIL.useState("back")}{@body const [shares,setShares]=DIL.useState(true)}<text>Workload type</text><segmented-control value={kind} onChange={setKind} options={[{label:"Windows",value:"win"},{label:"SQL Server",value:"sql"}]}/>{#each ["Validate",...(kind==="sql"?[...(mode==="back"?["Restore"]:["Configure"]),"Mount"]:[]),...(shares?["Shares"]:[])] as step,i}<row>{i+1} {step}</row>{/each}';
+    const recovery = render(recoverySource);
+    assert(['Selected:', 'SQL Server', 'Validate', 'Restore', 'Mount', 'Shares'].every((value) => recovery.html.includes(value)) && !recovery.html.includes('Original source is preserved'), 'Standalone selector and conditional spread sequence render their initial state');
+    const membership = render('{@body const [done,setDone]=DIL.useState([])}{#each ["First","Second"] as item,i}<checkbox checked={done.includes(i)} onChange={v=>setDone(old=>v?[...old,i]:old.filter(n=>n!==i))} lineThrough={done.includes(i)}>{item}</checkbox>{/each}');
+    assert(membership.html.includes('First') && membership.html.includes('Second') && !membership.html.includes('Original source is preserved'), 'Array membership renders initial unchecked checklist items');
+    const paddingResult = render('<box padding={{left:4}} gap={3}><row>Resource group</row></box>');
+    assert(paddingResult.html.includes('padding-left:16px') && paddingResult.html.includes('Resource group') && !paddingResult.html.includes('Original source is preserved'), 'Directional box padding renders without a fallback');
+    // Render calculator inputs and computed totals without running event handlers.
+    const calculator = '{@body const [amount,setAmount]=DIL.useState("10000")}{@body const [capacity,setCapacity]=DIL.useState("12")}{@body const num=v=>Math.max(0,Number(v)||0)}{@body const money=n=>n.toLocaleString("en-US",{style:"currency",currency:"USD",maximumFractionDigits:2})}{@body const rows=[{size:num(capacity)}]}{@body const total=rows.reduce((s,v)=>s+v.size,0)}<card><caption>Editable inputs</caption>{#each [{n:"Storage",v:amount,f:setAmount}] as field}<label>{field.n}</label><input value={field.v} onChange={field.f}/>{/each}<text>{money(num(amount))}</text><text>{total.toLocaleString()} TB</text></card>';
+    const calculatorResult = render(calculator);
+    assert(calculatorResult.html.includes('$10,000.00') && calculatorResult.html.includes('12 TB') && calculatorResult.html.includes('10000') && calculatorResult.html.includes('Static snapshot') && !calculatorResult.html.includes('Editable inputs') && !calculatorResult.html.includes('Original source is preserved'), 'Calculator exports initial inputs and calculated values as a labeled static snapshot');
+    assert(CGXRich.expand('{@body const bad=x=>globalThis.alert(x)}<text>{bad(1)}</text>').unsupported, 'Calculator helpers cannot invoke arbitrary functions');
     // Keep generated images while omitting unrelated intermediate tool content.
     const imageConversation = {current_node:'answer',mapping:{
       user:{parent:null,message:{id:'user',author:{role:'user'},content:{content_type:'text',parts:['Create an image']}}},
