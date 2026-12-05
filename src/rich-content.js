@@ -4,6 +4,7 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-05
 // Revision History:
+//   2026-12-05 - Resolve bounded nested template projections in generated configurations.
 //   2026-12-05 - Render standalone selectors and bounded array operations.
 //   2026-12-05 - Support directional box padding in rich content.
 //   2026-12-05 - Render bounded calculator snapshots from initial state.
@@ -28,7 +29,6 @@
   const own = (value, key) => Object.hasOwn(value, key);
   const escape = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
   const codePattern = /(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\1[ \t]*(?=\n|$)|$)|(`+)[^\n]*?\2|<\/?[A-Za-z]/g;
-  const templatePattern = /`(?:\\[\s\S]|[^`\\])*`/y;
   const componentTags = new Set(['writingblock','card','row','col','box','grid','grid-item','table','table-row','table-cell','text','title','caption','label','input','badge','divider','spacer','checkbox','button','list','list-item','bold','italic','icon','favicon','link','chart','segmented-control','rich-fallback']);
   const voidComponents = new Set(['divider','spacer','input','icon','favicon','chart','segmented-control','rich-fallback']);
   const numericFunctions = new Map([
@@ -41,7 +41,10 @@
   function codeRanges(source) {
     const ranges = [];
     const pattern = new RegExp(codePattern);
+    const templates = [...sourceTokens(source)].filter((token) => token.body?.trimStart().startsWith('`'));
     for (let match; (match = pattern.exec(source));) {
+      const template = templates.find((token) => match.index > token.start && match.index < token.end);
+      if (template) { pattern.lastIndex = template.end; continue; }
       if (match[1] || match[2]) {
         ranges.push({start:match.index,end:pattern.lastIndex});
         continue;
@@ -71,7 +74,8 @@
   }
 
   // Match nested braces without treating braces inside strings as delimiters.
-  function brace(source, start, limit = source.length) {
+  function brace(source, start, limit = source.length, nesting = 0) {
+    if (nesting > 24) throw new Error('Template nesting limit exceeded');
     let depth = 0, quote = null;
     for (let index = start; index < limit; index++) {
       const char = source[index];
@@ -80,13 +84,22 @@
         else if (char === quote) quote = null;
       } else if (char === '"' || char === "'") quote = char;
       else if (char === '`') {
-        templatePattern.lastIndex = index;
-        if (!templatePattern.test(source)) throw new Error('Unclosed template string');
-        index = templatePattern.lastIndex - 1;
+        index = templateEnd(source, index, limit, nesting + 1) - 1;
       } else if (char === '{') depth++;
       else if (char === '}' && --depth === 0) return {body:source.slice(start + 1, index),end:index + 1};
     }
     throw new Error('Unclosed template expression');
+  }
+
+  // Scan nested interpolations while keeping embedded template strings intact.
+  function templateEnd(source, start, limit = source.length, nesting = 0) {
+    if (nesting > 24) throw new Error('Template nesting limit exceeded');
+    for (let index = start + 1; index < limit; index++) {
+      if (source[index] === '\\') index++;
+      else if (source[index] === '`') return index + 1;
+      else if (source[index] === '$' && source[index + 1] === '{') index = brace(source, index + 1, limit, nesting + 1).end - 1;
+    }
+    throw new Error('Unclosed template string');
   }
 
   // Read one tag without confusing quoted comparison signs or attribute expressions with tag boundaries.
@@ -229,12 +242,12 @@
     const tokens = [];
     let position = 0, cursor = 0;
     while (position < source.length) {
-      const pattern = source[position] === '`' ? templatePattern : lexer;
-      pattern.lastIndex = position;
-      const match = pattern.exec(source);
+      lexer.lastIndex = position;
+      const end = source[position] === '`' ? templateEnd(source, position) : null;
+      const match = end === null ? lexer.exec(source) : [source.slice(position, end)];
       if (--budget.operations < 0) throw new Error('Expression evaluation limit exceeded');
       if (!match) throw new Error('Unsupported template expression');
-      position = pattern.lastIndex;
+      position = end ?? lexer.lastIndex;
       if (!/^\s+$/.test(match[0])) tokens.push(match[0]);
     }
     const expect = (token) => { if (tokens[cursor++] !== token) throw new Error('Unexpected expression token'); };
@@ -326,6 +339,20 @@
       else throw new Error('Unsupported expression value');
       while (tokens[cursor] === '.' || tokens[cursor] === '[') {
         const access = tokens[cursor++];
+        if (access === '.' && tokens[cursor] === 'map' && tokens[cursor + 1] === '(') {
+          // Parse only a template projection followed by join, without executing callbacks.
+          cursor += 2;
+          const parameter = tokens[cursor++];
+          if (!/^[A-Za-z_$][\w$]*$/.test(parameter || '') || blocked.has(parameter)) throw new Error('Unsupported map parameter');
+          expect('=>');
+          const template = tokens[cursor++];
+          if (!template?.startsWith('`')) throw new Error('Unsupported map projection');
+          expect(')'); expect('.'); expect('join'); expect('(');
+          const separator = conditional(depth + 1);
+          expect(')');
+          node = {kind:'mapJoin',array:node,parameter,template,separator};
+          continue;
+        }
         if (access === '.' && tokens[cursor] === 'includes' && tokens[cursor + 1] === '(') {
           // Permit only bounded array membership checks, not arbitrary method calls.
           cursor += 2;
@@ -461,6 +488,14 @@
         const array = read(node.array), value = read(node.argument);
         if (!Array.isArray(array) || array.length > 256 || (value !== null && typeof value === 'object')) throw new Error('Unsupported array membership');
         return array.includes(value);
+      }
+      if (node.kind === 'mapJoin') {
+        // Project bounded primitive values using the existing expression evaluator.
+        const array = read(node.array), separator = read(node.separator);
+        if (!Array.isArray(array) || array.length > 256 || typeof separator !== 'string' || separator.length > 128 || array.some((value) => value !== null && !['string','number','boolean'].includes(typeof value))) throw new Error('Unsupported map projection');
+        const output = array.map((value) => expression(node.template, Object.assign(Object.create(null), environment, {[node.parameter]:value}), budget)).join(separator);
+        if (output.length > 100000) throw new Error('Template output limit exceeded');
+        return output;
       }
       if (node.kind === 'numericCall') {
         // Refuse nonnumeric arguments instead of coercing conversation data.

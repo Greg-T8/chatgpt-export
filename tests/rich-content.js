@@ -4,6 +4,7 @@
 // Author        : Greg Tate & coding agent
 // Last Modified : 2026-12-05
 // Revision History:
+//   2026-12-05 - Cover nested DNS template projections and safe limits.
 //   2026-12-05 - Cover standalone selectors, array spreads, and checklist membership.
 //   2026-12-05 - Cover directional padding without losing box content.
 //   2026-12-05 - Verify static calculator values and restricted helper calls.
@@ -35,6 +36,13 @@
   };
   const parse = (html) => new DOMParser().parseFromString(html, 'text/html');
   try {
+    const dscSource = '{@body const targets={azure:{dns:["10.0.0.1","10.0.0.2"],route:"Present"}}}{@body const target="azure"}<text>{`DnsServerAddress RecoveryDNS { Address = ${targets[target].dns.map(x=>`\'${x}\'`).join(", ")} } Route { Ensure = \'${targets[target].route}\' }`}</text>';
+    const dsc = render(dscSource);
+    assert(dsc.html.includes('10.0.0.1') && dsc.html.includes('10.0.0.2') && dsc.html.includes('Present') && !dsc.html.includes('Original source is preserved') && !dsc.html.includes('${'), 'Nested template projections render DNS values and route state');
+    const unsafeProjection = CGXRich.expand('{@body const values=["a"]}<text>{values.map(x=>danger(x)).join(",")}</text>');
+    assert(unsafeProjection.unsupported, 'Map projections cannot invoke arbitrary functions');
+    const oversizedProjection = CGXRich.expand('{@body const values=["a"]}<text>{values.map(x=>`a`).join("'.concat('x'.repeat(129), '")}</text>'));
+    assert(oversizedProjection.unsupported, 'Map projections reject oversized separators');
     const recoverySource = '{@body const [kind,setKind]=DIL.useState("sql")}{@body const [mode,setMode]=DIL.useState("back")}{@body const [shares,setShares]=DIL.useState(true)}<text>Workload type</text><segmented-control value={kind} onChange={setKind} options={[{label:"Windows",value:"win"},{label:"SQL Server",value:"sql"}]}/>{#each ["Validate",...(kind==="sql"?[...(mode==="back"?["Restore"]:["Configure"]),"Mount"]:[]),...(shares?["Shares"]:[])] as step,i}<row>{i+1} {step}</row>{/each}';
     const recovery = render(recoverySource);
     assert(['Selected:', 'SQL Server', 'Validate', 'Restore', 'Mount', 'Shares'].every((value) => recovery.html.includes(value)) && !recovery.html.includes('Original source is preserved'), 'Standalone selector and conditional spread sequence render their initial state');
