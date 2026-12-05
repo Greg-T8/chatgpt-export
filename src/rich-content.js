@@ -2,8 +2,9 @@
 // Description   : Parse bounded rich templates and render safe document components.
 // Context       : ChatGPT Markdown Export; shared document and SVG source pipeline.
 // Author        : Greg Tate & coding agent
-// Last Modified : 2026-12-04
+// Last Modified : 2026-12-05
 // Revision History:
+//   2026-12-05 - Expand segmented graphic states and their dependent bindings.
 //   2026-12-04 - Render object-backed checklist snapshots and bounded counts.
 //   2026-12-04 - Preserve code tabs and readable icon labels in Word transcripts.
 //   2026-12-04 - Preserve inline components within Markdown table structure.
@@ -445,23 +446,36 @@
     return evaluate(tree);
   }
 
-  // Expand a leading segmented control as one static copy of its box per option.
+  // Expand a leading segmented control as one static copy of its container per option.
   function staticStateBoxes(source) {
     if (!/<segmented-control\b/i.test(source)) return source;
     let option = 'CGXSTATEOPTION';
     while (source.includes(option)) option += 'X';
     const boxes = [], edits = [];
     for (const tag of markupTags(source)) {
-      if (tag.tag === 'box') {
+      if (tag.tag === 'box' || tag.tag === 'card') {
         if (tag.selfClosing) continue;
         if (!tag.closing) boxes.push({tag});
         else {
-          const box = boxes.pop();
+          const box = boxes.at(-1);
+          if (!box || box.tag.tag !== tag.tag) continue;
+          boxes.pop();
           if (!box?.control) continue;
           const {control, choices, state} = box;
+          // Recompute earlier derived bindings after selecting each state.
+          const dependent = new Set([state]), declarations = [];
+          for (const token of sourceTokens(source.slice(0, box.tag.start))) {
+            const declaration = token.body?.trim().match(/^@body\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*([\s\S]+?)\s*;?$/);
+            if (!declaration || blocked.has(declaration[1])) continue;
+            const identifiers = declaration[2].replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '').match(/[A-Za-z_$][\w$]*/g) || [];
+            if (identifiers.some((name) => dependent.has(name))) {
+              dependent.add(declaration[1]);
+              declarations.push(source.slice(token.start, token.end));
+            }
+          }
           edits.push(
             {start:box.tag.start,end:box.tag.start,text:`{#each ${choices} as ${option}}`},
-            {start:control.start,end:control.end,text:`{@body const ${state} = ${option}.value}`},
+            {start:control.start,end:control.end,text:`{@body const ${state} = ${option}.value}${declarations.join('')}`},
             {start:tag.end,end:tag.end,text:'{/each}'}
           );
         }

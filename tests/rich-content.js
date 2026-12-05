@@ -2,8 +2,9 @@
 // Description   : Verify general rich templates, document components, and writing blocks.
 // Context       : ChatGPT Markdown Export browser regression suite.
 // Author        : Greg Tate & coding agent
-// Last Modified : 2026-12-04
+// Last Modified : 2026-12-05
 // Revision History:
+//   2026-12-05 - Cover segmented graphics with state-derived declarations.
 //   2026-12-04 - Cover nested checklist change handlers from the supplied export.
 //   2026-12-04 - Cover object-backed grouped checklist snapshots.
 //   2026-12-04 - Cover inline components in Markdown tables across export formats.
@@ -35,6 +36,10 @@
       .replace(/\}\)\(\);\s*$/, 'globalThis.richTest = {prepareSourceDiagrams,exportConversation,diagnosticSnapshot};})();');
     new Function('testApi', instrumented)({runtime:{onMessage:{addListener(){}}}});
     const expr = (body) => CGXRich.expand(`<svg><text>{${body}}</text></svg>`, true);
+    // Verify each graphic receives its own state and recomputed dependent values.
+    const modes = '{@body const [mode,setMode]=DIL.useState("a")}{@body const modes={a:{heading:"Alpha"},b:{heading:"Beta"}}}{@body const m=modes[mode]}<card><segmented-control value={mode} onChange={setMode} options={[{label:"A",value:"a"},{label:"B",value:"b"}]}/><title>{m.heading}</title><svg viewBox="0 0 100 50"><text>{m.heading}</text>{#if mode==="b"}<path d="M1 1 L2 2"/>{/if}</svg></card>';
+    const graphicSnapshots = CGXRich.expand(modes, false, true);
+    assert(!graphicSnapshots.unsupported && (graphicSnapshots.source.match(/<svg/g) || []).length === 2 && graphicSnapshots.source.includes('<title>Alpha</title>') && graphicSnapshots.source.includes('<title>Beta</title>') && (graphicSnapshots.source.match(/<path/g) || []).length === 1 && !graphicSnapshots.source.includes('segmented-control'), 'Segmented cards expand ordered, independently resolved graphic states');
     assert(expr('true ? "one" : missing.field').source.includes('one'), 'Ternaries evaluate only their selected branch');
     assert(expr('false && missing.field').source.includes('false'), 'Logical AND short circuits unavailable variables');
     assert(expr('true || missing.field').source.includes('true'), 'Logical OR short circuits unavailable variables');
